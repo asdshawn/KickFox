@@ -7,6 +7,13 @@
   dist\release\Update.zip             Auto-update package
   dist\release\Update.zip.sig         RSA-SHA256 signature of Update.zip
   dist\repo\                          Exactly the files that belong in the GitHub repository
+
+.NOTES
+  KickFox.exe            Tray icon + settings (runs as the signed-in user, no elevation)   User.manifest
+  KickFoxService.exe     Windows service (LocalSystem): monitoring + adapter restarts       (console subsystem for --console)
+  Updater.exe            Applies signed updates                                            Admin.manifest
+  KickFoxInstaller.exe   Installer with the four program files embedded                    Admin.manifest
+  KickFoxUninstaller.exe Uninstaller                                                       Admin.manifest
 #>
 param(
     [string]$PrivateKeyPath = (Join-Path $env:USERPROFILE ".kickfox\signing_private.xml")
@@ -26,19 +33,32 @@ function Invoke-Csc([string[]]$cscArgs) {
     if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $($cscArgs[-1])" }
 }
 
-$icons = "/res:IconNormal.ico", "/res:IconKickA.ico", "/res:IconKickB.ico", "/res:IconFatal.ico"
+$common  = "AppVersion.cs", "Shared.cs"                      # every executable
+$setup   = "ServiceSetup.cs"                                  # everything that (un)registers the service
+$refs    = "/r:System.Web.Extensions.dll", "/r:System.ServiceProcess.dll"
+$icons   = "/res:IconNormal.ico", "/res:IconKickA.ico", "/res:IconKickB.ico", "/res:IconFatal.ico"
+$winIcon = "/win32icon:icon.ico"
 
-Write-Host "Compiling KickFox.exe..."
-Invoke-Csc (@("/target:winexe", "/win32icon:icon.ico", "/r:System.Web.Extensions.dll", "/res:UpdatePublicKey.xml") + $icons + @("/out:KickFox.exe", "AppVersion.cs", "UpdateVerifier.cs", "KickFoxApp.cs"))
+Write-Host "Compiling KickFox.exe (tray, unelevated)..."
+Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:User.manifest", "/res:UpdatePublicKey.xml") + $refs + $icons +
+            @("/out:KickFox.exe") + $common + @($setup, "UpdateVerifier.cs", "KickFoxApp.cs"))
 
-Write-Host "Compiling KickFoxUninstaller.exe..."
-Invoke-Csc @("/target:winexe", "/win32icon:icon.ico", "/out:KickFoxUninstaller.exe", "AppVersion.cs", "KickFoxUninstaller.cs")
+Write-Host "Compiling KickFoxService.exe (Windows service)..."
+Invoke-Csc (@("/target:exe", $winIcon) + $refs + @("/out:KickFoxService.exe") + $common + @("KickFoxService.cs"))
 
 Write-Host "Compiling Updater.exe..."
-Invoke-Csc @("/target:winexe", "/win32icon:icon.ico", "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll", "/res:UpdatePublicKey.xml", "/out:Updater.exe", "AppVersion.cs", "UpdateVerifier.cs", "Updater.cs")
+Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:Admin.manifest", "/res:UpdatePublicKey.xml",
+              "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll") + $refs +
+            @("/out:Updater.exe") + $common + @($setup, "UpdateVerifier.cs", "Updater.cs"))
+
+Write-Host "Compiling KickFoxUninstaller.exe..."
+Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:Admin.manifest") + $refs +
+            @("/out:KickFoxUninstaller.exe") + $common + @($setup, "KickFoxUninstaller.cs"))
 
 Write-Host "Compiling KickFoxInstaller.exe (with embedded payload)..."
-Invoke-Csc @("/target:winexe", "/win32icon:icon.ico", "/res:KickFox.exe,payload.KickFox.exe", "/res:KickFoxUninstaller.exe,payload.KickFoxUninstaller.exe", "/res:Updater.exe,payload.Updater.exe", "/out:KickFoxInstaller.exe", "AppVersion.cs", "KickFoxInstaller.cs")
+$payload = "KickFox.exe", "KickFoxService.exe", "KickFoxUninstaller.exe", "Updater.exe" | ForEach-Object { "/res:$_,payload.$_" }
+Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:Admin.manifest") + $refs + $payload +
+            @("/out:KickFoxInstaller.exe") + $common + @($setup, "KickFoxInstaller.cs"))
 
 # ── Release assets ───────────────────────────────────────────────
 $dist = Join-Path $PSScriptRoot "dist"
@@ -48,9 +68,9 @@ Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $release, $staging | Out-Null
 
 Copy-Item KickFoxInstaller.exe $release
-Copy-Item KickFox.exe, KickFoxUninstaller.exe $staging
-# Shipped as Updater.new.exe: a running Updater.exe can't overwrite itself (old v1.0.0 updaters skip
-# "Updater.exe" entirely), so KickFox.exe swaps the new updater in on its next start.
+Copy-Item KickFox.exe, KickFoxService.exe, KickFoxUninstaller.exe $staging
+# Shipped as Updater.new.exe: a running Updater.exe can't overwrite itself, so the service
+# swaps the new updater in once the old one has exited.
 Copy-Item Updater.exe (Join-Path $staging "Updater.new.exe")
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -79,12 +99,13 @@ else {
     Write-Warning "Private key not found at $PrivateKeyPath. Update.zip.sig was NOT created; clients will refuse this update."
 }
 
-# ── Repository snapshot (for uploading via the GitHub web UI) ────
+# ── Repository snapshot ──────────────────────────────────────────
 $repoFiles = @(
     ".gitignore", "LICENSE", "README.md",
     "Build.ps1", "New-SigningKey.ps1",
-    "AppVersion.cs", "UpdateVerifier.cs", "KickFoxApp.cs", "KickFoxInstaller.cs", "KickFoxUninstaller.cs", "Updater.cs",
-    "UpdatePublicKey.xml",
+    "AppVersion.cs", "Shared.cs", "ServiceSetup.cs", "UpdateVerifier.cs",
+    "KickFoxApp.cs", "KickFoxService.cs", "KickFoxInstaller.cs", "KickFoxUninstaller.cs", "Updater.cs",
+    "User.manifest", "Admin.manifest", "UpdatePublicKey.xml",
     "icon.ico", "IconNormal.ico", "IconKickA.ico", "IconKickB.ico", "IconFatal.ico"
 )
 $repo = Join-Path $dist "repo"

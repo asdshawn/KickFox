@@ -1,21 +1,23 @@
 ﻿using System;
-using System.Drawing;
-using System.Windows.Forms;
-using System.IO;
-using System.Diagnostics;
-using System.Net.NetworkInformation;
-using System.Threading;
 using System.Collections.Generic;
-using System.Security.Principal;
-using System.Net;
-using System.Web.Script.Serialization;
-using System.Net.Sockets;
-using System.Runtime.InteropServices;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Security.Principal;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace KickFox
 {
+    /// <summary>
+    /// KickFox.exe — the unprivileged half of KickFox: tray icon, settings window and update client.
+    /// All monitoring and adapter restarts happen in KickFoxService.exe; this app talks to it over a named pipe.
+    /// </summary>
     static class Program
     {
         [STAThread]
@@ -23,202 +25,241 @@ namespace KickFox
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            
-            if (!IsAdministrator())
+
+            string exe = Application.ExecutablePath;
+            string dir = Path.GetDirectoryName(exe);
+            bool trayOnly = HasArg(args, "--tray");
+
+            if (HasArg(args, "--repair"))
             {
-                var psi = new ProcessStartInfo();
-                psi.FileName = Application.ExecutablePath;
-                psi.Arguments = string.Join(" ", args);
-                psi.UseShellExecute = true;
-                psi.Verb = "runas";
-                try { Process.Start(psi); } catch { }
+                Environment.ExitCode = Repair(dir) ? 0 : 1;
                 return;
             }
 
-            bool isNewInstance;
-            Mutex mutex = new Mutex(true, "{9A6F0AC4-B9A1-45fd-A8CF-72F04E6BDE8F}", out isNewInstance);
-
-            if (!isNewInstance)
+            bool isNew;
+            using (var mutex = new Mutex(true, Names.TrayMutex, out isNew))
             {
-                try
+                if (!isNew)
                 {
-                    using (EventWaitHandle ewh = EventWaitHandle.OpenExisting("KickFoxShowEvent"))
-                    {
-                        ewh.Set();
-                    }
+                    if (!trayOnly) SignalShowSettings();
+                    return;
                 }
-                catch { }
-                return;
-            }
 
-            bool startMinimized = false;
-            if (args.Length > 0 && args[0] == "--tray")
-            {
-                startMinimized = true;
-            }
+                if (!IsServiceInstalledSafe())
+                {
+                    if (IsAdministrator())
+                    {
+                        // Upgrade from v1.x: the old updater restarts us elevated. Finish setup, then drop privileges.
+                        if (Repair(dir))
+                        {
+                            mutex.ReleaseMutex();
+                            ServiceSetup.LaunchUnelevated(exe);
+                        }
+                        return;
+                    }
 
-            Application.Run(new MonitorForm(startMinimized));
-            GC.KeepAlive(mutex);
+                    DialogResult answer = MessageBox.Show(
+                        L10n.T("The KickFox background service is not installed, so your connection is not being monitored.\n\nInstall it now? (Administrator permission required)",
+                               "KickFox 背景服務尚未安裝，目前沒有在監控網路。\n\n要現在安裝嗎？（需要系統管理員權限）"),
+                        "KickFox", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (answer == DialogResult.Yes) RunRepairElevated(exe);
+                }
+
+                Application.Run(new TrayApp(!trayOnly));
+            }
+        }
+
+        static bool HasArg(string[] args, string name)
+        {
+            foreach (string a in args) if (a.Equals(name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         static bool IsAdministrator()
         {
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
             {
-                WindowsPrincipal principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             }
         }
-    }
 
-    public class Config
-    {
-        public int CheckIntervalSeconds { get; set; }
-        public bool UseMaxRetries { get; set; }
-        public int MaxRetries { get; set; }
-        public List<string> PingTargets { get; set; }
-        public bool IsEnabled { get; set; }
-        public int UpdateCheckDays { get; set; }
-        public string LastUpdateCheck { get; set; }
-        
-        public Config() 
-        { 
-            CheckIntervalSeconds = 60; 
-            UseMaxRetries = true;
-            MaxRetries = 3; 
-            PingTargets = new List<string> { "8.8.8.8", "1.1.1.1", "168.95.1.1" }; 
-            IsEnabled = true; 
-            UpdateCheckDays = 1;
-            LastUpdateCheck = DateTime.MinValue.ToString("yyyy-MM-dd HH:mm:ss");
+        static bool IsServiceInstalledSafe()
+        {
+            try { return ServiceSetup.IsServiceInstalled(); } catch { return true; }
+        }
+
+        static bool Repair(string dir)
+        {
+            try
+            {
+                ServiceSetup.InstallOrUpdate(dir);
+                ServiceSetup.StartService();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(L10n.T("KickFox setup could not be completed:\n", "KickFox 設定未能完成：\n") + ex.Message, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        static void RunRepairElevated(string exe)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exe, "--repair");
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                using (Process p = Process.Start(psi)) p.WaitForExit();
+            }
+            catch (Win32Exception) { } // UAC prompt cancelled
+        }
+
+        static void SignalShowSettings()
+        {
+            try
+            {
+                using (EventWaitHandle ewh = EventWaitHandle.OpenExisting(Names.ShowSettingsEvent)) ewh.Set();
+            }
+            catch { }
         }
     }
 
     public class TargetInputDialog : Form
     {
         public string TargetIP { get; private set; }
-        private TextBox txtInput;
+        private readonly TextBox txtInput;
 
         public TargetInputDialog()
         {
-            this.Text = "Add Ping Target";
-            this.Size = new Size(300, 150);
-            this.FormBorderStyle = FormBorderStyle.FixedDialog;
-            this.StartPosition = FormStartPosition.CenterParent;
-            this.MaximizeBox = false;
-            this.MinimizeBox = false;
+            SuspendLayout();
+            Font = SystemFonts.MessageBoxFont;
+            Text = L10n.T("Add Ping Target", "新增 Ping 目標");
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
 
-            Label lbl = new Label(); lbl.Text = "Enter IP Address or Hostname:"; lbl.Location = new Point(20, 20); lbl.AutoSize = true;
-            txtInput = new TextBox(); txtInput.Location = new Point(20, 45); txtInput.Width = 240;
+            var lbl = new Label { Text = L10n.T("IP address or host name:", "IP 位址或主機名稱："), Location = new Point(16, 16), AutoSize = true };
+            txtInput = new TextBox { Location = new Point(16, 40), Width = 280 };
+            var btnOk = new Button { Text = L10n.T("OK", "確定"), Location = new Point(134, 76), Size = new Size(78, 28) };
+            btnOk.Click += delegate { TargetIP = txtInput.Text.Trim(); DialogResult = DialogResult.OK; Close(); };
+            var btnCancel = new Button { Text = L10n.T("Cancel", "取消"), Location = new Point(218, 76), Size = new Size(78, 28) };
+            btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
 
-            Button btnOk = new Button(); btnOk.Text = "OK"; btnOk.Location = new Point(100, 80); btnOk.Width = 75;
-            btnOk.Click += delegate { TargetIP = txtInput.Text.Trim(); this.DialogResult = DialogResult.OK; this.Close(); };
+            Controls.AddRange(new Control[] { lbl, txtInput, btnOk, btnCancel });
+            AcceptButton = btnOk;
+            CancelButton = btnCancel;
 
-            Button btnCancel = new Button(); btnCancel.Text = "Cancel"; btnCancel.Location = new Point(185, 80); btnCancel.Width = 75;
-            btnCancel.Click += delegate { this.DialogResult = DialogResult.Cancel; this.Close(); };
-
-            this.Controls.Add(lbl);
-            this.Controls.Add(txtInput);
-            this.Controls.Add(btnOk);
-            this.Controls.Add(btnCancel);
-            this.AcceptButton = btnOk;
-            this.CancelButton = btnCancel;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(312, 118);
+            ResumeLayout(false);
+            PerformLayout();
         }
     }
-
-    public class MonitorForm : Form
+    public class TrayApp : Form
     {
         public const string CURRENT_VERSION = "v" + AppInfo.Version;
-        
+        private const int ServiceTimeoutMs = 1500;
+
+        private readonly bool showOnStart;
         private EventWaitHandle showEvent;
-        private Thread showEventThread;
         private NotifyIcon trayIcon;
-        private ContextMenu trayMenu;
-        private System.Windows.Forms.Timer monitorTimer;
-        private int consecutiveFailures = 0;
-        private bool isSleeping = false;
-        private volatile bool isChecking = false;
-        private DateTime sleepUntil = DateTime.MinValue;
-        private Config config;
-        private string configPath;
-        private string logPath;
-
-        // Dynamic Icons
-        private Icon iconNormal;
-        private Icon iconKickA;
-        private Icon iconKickB;
-        private Icon iconFatal;
-        private Icon iconPaused;
+        private System.Windows.Forms.Timer statusTimer;
         private System.Windows.Forms.Timer animTimer;
-        private bool isAnimFrameA = true;
-        private string currentTrayMode = "Normal"; // Normal, Kick, Fatal, Paused
+        private int statusPollBusy;
+        private Config serviceConfig;          // last config received from the service
+        private bool updateCheckScheduled;
 
-        // UI Controls
+        private Icon iconNormal, iconKickA, iconKickB, iconFatal, iconPaused;
+        private bool isAnimFrameA = true;
+        private string currentTrayMode = "";
+
+        // Settings UI
         private CheckBox chkEnable;
         private GroupBox grpSettings;
-        private TextBox txtInterval;
+        private NumericUpDown nudInterval, nudMaxRetries, nudUpdateDays;
         private CheckBox chkUseMaxRetries;
-        private TextBox txtMaxRetries;
-        private TextBox txtUpdateDays;
-        
         private ListBox lstTargets;
-        private Button btnAddTarget;
-        private Button btnRemoveTarget;
-        private Button btnMoveUp;
-        private Button btnMoveDown;
-
-        private GroupBox grpStatus;
+        private Button btnCheckUpdate, btnCheckNow;
         private Panel pnlStatusLight;
         private Label lblStatus;
 
-        private Button btnConfirm;
-        private Button btnApply;
-        private Button btnCancel;
-        private Button btnCheckUpdate;
-
-        public MonitorForm(bool startMinimized)
+        public TrayApp(bool showOnStart)
         {
-            showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "KickFoxShowEvent");
-            showEventThread = new Thread(new ThreadStart(WaitShowEvent));
-            showEventThread.IsBackground = true;
-            showEventThread.Start();
-
-            string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "KickFox");
-            if (!Directory.Exists(appData)) Directory.CreateDirectory(appData);
-            
-            configPath = Path.Combine(appData, "config.ini");
-            logPath = Path.Combine(appData, "monitor_log.txt");
-            LoadConfig();
-            ApplyStagedUpdater();
-
-            LoadDynamicIcons();
-
+            this.showOnStart = showOnStart;
+            LoadIcons();
             InitializeUI();
             InitializeTray();
-            InitializeTimer();
 
-            if (startMinimized)
+            showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Names.ShowSettingsEvent);
+            var t = new Thread(WaitShowEvent);
+            t.IsBackground = true;
+            t.Start();
+
+            statusTimer = new System.Windows.Forms.Timer();
+            statusTimer.Interval = 1500;
+            statusTimer.Tick += delegate { PollStatus(); };
+            statusTimer.Start();
+
+            if (!showOnStart)
             {
-                this.WindowState = FormWindowState.Minimized;
-                this.ShowInTaskbar = false;
+                WindowState = FormWindowState.Minimized;
+                ShowInTaskbar = false;
             }
         }
 
-        private void LoadDynamicIcons()
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+            if (!showOnStart)
+            {
+                Hide();
+                ShowInTaskbar = false;
+            }
+            else
+            {
+                OnSettings(null, null);
+            }
+            PollStatus();
+        }
+
+        // ───────────────────────── Icons ─────────────────────────
+
+        private void LoadIcons()
         {
             var asm = System.Reflection.Assembly.GetExecutingAssembly();
-            try { iconNormal = new Icon(asm.GetManifestResourceStream("IconNormal.ico")); } catch { iconNormal = SystemIcons.Shield; }
-            try { iconKickA = new Icon(asm.GetManifestResourceStream("IconKickA.ico")); } catch { iconKickA = SystemIcons.Warning; }
-            try { iconKickB = new Icon(asm.GetManifestResourceStream("IconKickB.ico")); } catch { iconKickB = SystemIcons.Warning; }
-            try { iconFatal = new Icon(asm.GetManifestResourceStream("IconFatal.ico")); } catch { iconFatal = SystemIcons.Error; }
-
+            Size size = SystemInformation.SmallIconSize; // pick the frame matching the current DPI
+            iconNormal = LoadIcon(asm, "IconNormal.ico", size, SystemIcons.Shield);
+            iconKickA = LoadIcon(asm, "IconKickA.ico", size, SystemIcons.Warning);
+            iconKickB = LoadIcon(asm, "IconKickB.ico", size, SystemIcons.Warning);
+            iconFatal = LoadIcon(asm, "IconFatal.ico", size, SystemIcons.Error);
             iconPaused = MakeGrayIcon(iconNormal) ?? iconFatal;
 
             animTimer = new System.Windows.Forms.Timer();
             animTimer.Interval = 500;
-            animTimer.Tick += AnimTimer_Tick;
+            animTimer.Tick += delegate
+            {
+                isAnimFrameA = !isAnimFrameA;
+                if (currentTrayMode == "Kick") trayIcon.Icon = isAnimFrameA ? iconKickA : iconKickB;
+            };
         }
 
-        /// <summary>Greyed-out, semi-transparent copy of the normal icon: "monitoring disabled" (not "failed").</summary>
+        private static Icon LoadIcon(System.Reflection.Assembly asm, string name, Size size, Icon fallback)
+        {
+            try
+            {
+                using (Stream s = asm.GetManifestResourceStream(name)) return new Icon(s, size);
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        /// <summary>Greyed-out, semi-transparent copy of the normal icon: "paused" (not "failed").</summary>
         private static Icon MakeGrayIcon(Icon source)
         {
             try
@@ -237,7 +278,7 @@ namespace KickFox
                             new float[] { 0, 0, 0, 0, 1 } }));
                         g.DrawImage(src, new Rectangle(0, 0, src.Width, src.Height), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, attributes);
                     }
-                    return Icon.FromHandle(gray.GetHicon()); // created once per process; handle intentionally kept
+                    return Icon.FromHandle(gray.GetHicon()); // created once per process
                 }
             }
             catch
@@ -246,42 +287,40 @@ namespace KickFox
             }
         }
 
-        private void AnimTimer_Tick(object sender, EventArgs e)
+        private void SetTrayState(string mode, string tooltip)
         {
-            isAnimFrameA = !isAnimFrameA;
-            if (currentTrayMode == "Kick")
+            if (mode != currentTrayMode)
             {
-                trayIcon.Icon = isAnimFrameA ? iconKickA : iconKickB;
+                currentTrayMode = mode;
+                if (mode == "Kick") { isAnimFrameA = true; trayIcon.Icon = iconKickA; animTimer.Start(); }
+                else
+                {
+                    animTimer.Stop();
+                    trayIcon.Icon = mode == "Fatal" ? iconFatal : mode == "Paused" ? iconPaused : iconNormal;
+                }
             }
+            if (tooltip.Length > 63) tooltip = tooltip.Substring(0, 60) + "...";
+            if (trayIcon.Text != tooltip) trayIcon.Text = tooltip;
         }
 
-        private void SetTrayState(string mode, string tooltipText)
-        {
-            currentTrayMode = mode;
-            if (mode == "Normal")
-            {
-                animTimer.Stop();
-                trayIcon.Icon = iconNormal;
-            }
-            else if (mode == "Kick")
-            {
-                animTimer.Start();
-                trayIcon.Icon = iconKickA;
-                isAnimFrameA = true;
-            }
-            else if (mode == "Fatal")
-            {
-                animTimer.Stop();
-                trayIcon.Icon = iconFatal;
-            }
-            else if (mode == "Paused")
-            {
-                animTimer.Stop();
-                trayIcon.Icon = iconPaused;
-            }
+        // ───────────────────────── Tray ─────────────────────────
 
-            if (tooltipText.Length > 63) tooltipText = tooltipText.Substring(0, 60) + "...";
-            trayIcon.Text = tooltipText;
+        private void InitializeTray()
+        {
+            var menu = new ContextMenuStrip();
+            var settingsItem = new ToolStripMenuItem(L10n.T("Settings", "設定"), null, OnSettings);
+            settingsItem.Font = new Font(settingsItem.Font, FontStyle.Bold);
+            menu.Items.Add(settingsItem);
+            menu.Items.Add(new ToolStripMenuItem(L10n.T("Check connection now", "立即檢查連線"), null, delegate { SendCheckNow(); }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem(L10n.T("Exit tray icon (monitoring keeps running)", "結束圖示（監控仍在背景執行）"), null, OnExit));
+
+            trayIcon = new NotifyIcon();
+            trayIcon.ContextMenuStrip = menu;
+            trayIcon.DoubleClick += OnSettings;
+            trayIcon.Icon = iconNormal;
+            trayIcon.Visible = true;
+            SetTrayState("Normal", L10n.T("KickFox: Starting...", "KickFox：啟動中..."));
         }
 
         private void WaitShowEvent()
@@ -290,200 +329,319 @@ namespace KickFox
             {
                 try
                 {
-                    if (showEvent.WaitOne())
-                    {
-                        if (this.IsHandleCreated)
-                        {
-                            this.Invoke(new Action(delegate { OnSettings(null, null); }));
-                        }
-                    }
+                    if (showEvent.WaitOne() && IsHandleCreated) BeginInvoke(new Action(delegate { OnSettings(null, null); }));
                 }
                 catch { Thread.Sleep(1000); }
             }
         }
 
-        private void LoadConfig()
+        // ───────────────────────── Service status ─────────────────────────
+
+        private void PollStatus()
         {
-            config = new Config();
-            if (File.Exists(configPath))
+            if (Interlocked.CompareExchange(ref statusPollBusy, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                var lines = File.ReadAllLines(configPath);
-                foreach (var line in lines)
+                PipeResponse response = null;
+                try { response = ControlClient.Send("status", ServiceTimeoutMs); } catch { }
+                RunOnUI(delegate
                 {
-                    var parts = line.Split('=');
-                    if (parts.Length == 2)
-                    {
-                        if (parts[0] == "CheckIntervalSeconds") { int interval; if (int.TryParse(parts[1], out interval)) config.CheckIntervalSeconds = interval; }
-                        if (parts[0] == "UseMaxRetries") { bool useMax; if (bool.TryParse(parts[1], out useMax)) config.UseMaxRetries = useMax; }
-                        if (parts[0] == "MaxRetries") { int retries; if (int.TryParse(parts[1], out retries)) config.MaxRetries = retries; }
-                        if (parts[0] == "IsEnabled") { bool isen; if (bool.TryParse(parts[1], out isen)) config.IsEnabled = isen; }
-                        if (parts[0] == "UpdateCheckDays") { int ud; if (int.TryParse(parts[1], out ud)) config.UpdateCheckDays = ud; }
-                        if (parts[0] == "LastUpdateCheck") { config.LastUpdateCheck = parts[1]; }
-                        if (parts[0] == "PingTargets") 
-                        {
-                            config.PingTargets.Clear();
-                            var targs = parts[1].Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
-                            foreach (var t in targs) config.PingTargets.Add(t.Trim());
-                        }
-                    }
-                }
-            }
-            else
-            {
-                SaveConfig();
-            }
+                    Interlocked.Exchange(ref statusPollBusy, 0);
+                    ApplyStatus(response == null ? null : response.Status);
+                });
+            });
         }
 
-        private void SaveConfig()
+        private void ApplyStatus(StatusSnapshot s)
         {
-            var lines = new List<string>();
-            lines.Add(string.Format("CheckIntervalSeconds={0}", config.CheckIntervalSeconds));
-            lines.Add(string.Format("UseMaxRetries={0}", config.UseMaxRetries));
-            lines.Add(string.Format("MaxRetries={0}", config.MaxRetries));
-            lines.Add(string.Format("IsEnabled={0}", config.IsEnabled));
-            lines.Add(string.Format("UpdateCheckDays={0}", config.UpdateCheckDays));
-            lines.Add(string.Format("LastUpdateCheck={0}", config.LastUpdateCheck));
-            lines.Add(string.Format("PingTargets={0}", string.Join(",", config.PingTargets.ToArray())));
-            File.WriteAllLines(configPath, lines.ToArray());
+            string trayMode, tooltip, headline;
+            Color color;
+
+            if (s == null)
+            {
+                pnlStatusLight.BackColor = Color.Gray;
+                lblStatus.Text = L10n.T("The KickFox service is not running.\nReinstall KickFox if this persists.", "KickFox 背景服務未執行。\n若持續發生，請重新安裝 KickFox。");
+                SetTrayState("Paused", L10n.T("KickFox: Background service is not running", "KickFox：背景服務未執行"));
+                SetSettingsAvailable(false);
+                return;
+            }
+
+            SetSettingsAvailable(true);
+            if (!updateCheckScheduled)
+            {
+                updateCheckScheduled = true;
+                LoadConfigFromService(false);
+                CheckForUpdates(false);
+            }
+
+            DateTime? sleepUntil = StatusSnapshot.ParseTime(s.SleepUntil);
+            string sleepText = sleepUntil.HasValue ? sleepUntil.Value.ToString("HH:mm") : "--:--";
+
+            switch (s.GetState())
+            {
+                case MonitorState.Online:
+                    trayMode = "Normal"; color = Color.LimeGreen;
+                    tooltip = string.Format(L10n.T("KickFox: Online (ping {0} ms)", "KickFox：連線正常（Ping {0} ms）"), s.PingMs);
+                    headline = string.Format(L10n.T("Online (ping {0} ms)", "連線正常（Ping {0} ms）"), s.PingMs);
+                    break;
+                case MonitorState.Kicking:
+                    trayMode = "Kick"; color = Color.Gold;
+                    tooltip = L10n.T("KickFox: Connection lost, kicking the Wi-Fi adapter...", "KickFox：偵測到斷線，正在踢醒網卡...");
+                    headline = L10n.T("Wi-Fi link lost. Restarting the adapter...", "Wi-Fi 連線中斷，正在重新啟動網卡...");
+                    break;
+                case MonitorState.UpstreamWifi:
+                    trayMode = "Fatal"; color = Color.Orange;
+                    tooltip = L10n.T("KickFox: Wi-Fi OK but internet down - check modem/ISP", "KickFox：Wi-Fi 正常但外網中斷，請檢查數據機/ISP");
+                    headline = L10n.T("Internet down, but your router is reachable.\nLikely a modem/ISP problem - Wi-Fi was not restarted.", "外網中斷，但路由器可以連線。\n可能是數據機或 ISP 的問題，未重啟 Wi-Fi。");
+                    break;
+                case MonitorState.UpstreamWired:
+                    trayMode = "Fatal"; color = Color.Orange;
+                    tooltip = L10n.T("KickFox: Internet down on wired connection", "KickFox：有線網路外網中斷，未重啟 Wi-Fi");
+                    headline = L10n.T("Internet down on your wired connection.\nWi-Fi was not restarted.", "有線網路的外網中斷。\n未重啟 Wi-Fi。");
+                    break;
+                case MonitorState.Sleeping:
+                    trayMode = "Fatal"; color = Color.Red;
+                    tooltip = string.Format(L10n.T("KickFox: Restarts failed - check modem/cables (retry {0})", "KickFox：重啟失敗，請檢查數據機或線路（{0} 再試）"), sleepText);
+                    headline = string.Format(L10n.T("Restarting Wi-Fi didn't help.\nPaused until {0}. Check your modem or cables.", "重啟 Wi-Fi 無效。\n暫停到 {0}，請檢查數據機或線路。"), sleepText);
+                    break;
+                case MonitorState.Disabled:
+                    trayMode = "Paused"; color = Color.Gray;
+                    tooltip = L10n.T("KickFox: Monitoring paused", "KickFox：監控已暫停");
+                    headline = L10n.T("Monitoring is paused.", "監控已暫停。");
+                    break;
+                case MonitorState.ResumeGrace:
+                    trayMode = "Normal"; color = Color.LightSkyBlue;
+                    tooltip = L10n.T("KickFox: Waiting for Wi-Fi after wake-up...", "KickFox：系統剛喚醒，等待 Wi-Fi 重新連線...");
+                    headline = L10n.T("PC just woke up. Waiting for Wi-Fi to reconnect...", "電腦剛從睡眠喚醒，等待 Wi-Fi 重新連線...");
+                    break;
+                default:
+                    trayMode = "Normal"; color = Color.LightSkyBlue;
+                    tooltip = L10n.T("KickFox: Checking connection...", "KickFox：正在檢查連線...");
+                    headline = L10n.T("Checking connection...", "正在檢查連線...");
+                    break;
+            }
+
+            SetTrayState(trayMode, tooltip);
+            pnlStatusLight.BackColor = color;
+
+            DateTime? lastChecked = StatusSnapshot.ParseTime(s.LastChecked);
+            string attempts = s.UseMaxRetries ? string.Format("{0} / {1}", s.Failures, s.MaxRetries) : string.Format(L10n.T("{0} (no limit)", "{0}（無上限）"), s.Failures);
+            lblStatus.Text = string.Format("{0}\n{1}{2}\n{3}{4}",
+                headline,
+                L10n.T("Last check: ", "上次檢查："), lastChecked.HasValue ? lastChecked.Value.ToString("HH:mm:ss") : "--",
+                L10n.T("Restart attempts: ", "重啟次數："), attempts);
         }
 
-        private void Log(string message)
+        private void SetSettingsAvailable(bool available)
         {
-            string logMsg = string.Format("{0:yyyy-MM-dd HH:mm:ss} - {1}", DateTime.Now, message);
-            try
-            {
-                File.AppendAllText(logPath, logMsg + Environment.NewLine);
-            }
-            catch { }
+            chkEnable.Enabled = available;
+            grpSettings.Enabled = available && chkEnable.Checked;
+            btnCheckNow.Enabled = available;
         }
 
-        private void UpdateStatusUI(Color color, string mainStatus)
+        private void SendCheckNow()
         {
-            string retriesStr = config.UseMaxRetries ? string.Format("{0} / {1}", consecutiveFailures, config.MaxRetries) : string.Format("{0} (No Limit)", consecutiveFailures);
-            string timeStr = DateTime.Now.ToString("HH:mm:ss");
-            string fullStatus = string.Format("{0}\nLast Checked: {1}\nFailed Retries: {2}", mainStatus, timeStr, retriesStr);
-
-            if (this.InvokeRequired)
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                this.Invoke(new Action(delegate { pnlStatusLight.BackColor = color; lblStatus.Text = fullStatus; }));
-            }
-            else
-            {
-                pnlStatusLight.BackColor = color; lblStatus.Text = fullStatus;
-            }
+                try { ControlClient.Send("checknow", ServiceTimeoutMs); } catch { }
+                RunOnUI(PollStatus);
+            });
         }
+        // ───────────────────────── Settings window ─────────────────────────
 
         private void InitializeUI()
         {
-            this.Text = "KickFox Settings (" + CURRENT_VERSION + ")";
-            this.Size = new Size(420, 560);
-            this.FormBorderStyle = FormBorderStyle.FixedDialog;
-            this.MaximizeBox = false;
-            this.StartPosition = FormStartPosition.CenterScreen;
+            SuspendLayout();
+            Font = SystemFonts.MessageBoxFont;
+            Text = "KickFox " + CURRENT_VERSION;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-            chkEnable = new CheckBox(); chkEnable.Text = "Enable KickFox Monitoring"; chkEnable.Location = new Point(20, 15); chkEnable.AutoSize = true; 
-            chkEnable.Font = new Font(chkEnable.Font, FontStyle.Bold);
-            chkEnable.Checked = config.IsEnabled;
-            chkEnable.CheckedChanged += delegate { grpSettings.Enabled = chkEnable.Checked; };
+            chkEnable = new CheckBox { Text = L10n.T("Enable monitoring", "啟用網路監控"), Location = new Point(16, 14), AutoSize = true };
+            chkEnable.Font = new Font(Font, FontStyle.Bold);
+            chkEnable.CheckedChanged += delegate { grpSettings.Enabled = chkEnable.Checked && chkEnable.Enabled; };
 
-            grpSettings = new GroupBox(); grpSettings.Text = "Monitor Settings"; grpSettings.Location = new Point(20, 45); grpSettings.Size = new Size(360, 265);
-            grpSettings.Enabled = config.IsEnabled;
+            grpSettings = new GroupBox { Text = L10n.T("Monitor settings", "監控設定"), Location = new Point(16, 42), Size = new Size(408, 250) };
+            var lblInterval = new Label { Text = L10n.T("Check interval (seconds):", "檢查間隔（秒）："), Location = new Point(16, 29), AutoSize = true };
+            nudInterval = new NumericUpDown { Location = new Point(220, 26), Width = 80, Minimum = 10, Maximum = 86400 };
+            chkUseMaxRetries = new CheckBox { Text = L10n.T("Max restart attempts:", "最多重啟次數："), Location = new Point(16, 59), AutoSize = true };
+            nudMaxRetries = new NumericUpDown { Location = new Point(220, 57), Width = 80, Minimum = 0, Maximum = 100 };
+            chkUseMaxRetries.CheckedChanged += delegate { nudMaxRetries.Enabled = chkUseMaxRetries.Checked; };
 
-            var lbl1 = new Label(); lbl1.Text = "Check Interval (sec):"; lbl1.Location = new Point(20, 30); lbl1.AutoSize = true;
-            txtInterval = new TextBox(); txtInterval.Text = config.CheckIntervalSeconds.ToString(); txtInterval.Location = new Point(160, 27); txtInterval.Width = 60;
-            
-            chkUseMaxRetries = new CheckBox(); chkUseMaxRetries.Text = "Enable Max Retries:"; chkUseMaxRetries.Location = new Point(20, 60); chkUseMaxRetries.AutoSize = true;
-            chkUseMaxRetries.Checked = config.UseMaxRetries;
-            
-            txtMaxRetries = new TextBox(); txtMaxRetries.Text = config.MaxRetries.ToString(); txtMaxRetries.Location = new Point(160, 57); txtMaxRetries.Width = 60;
-            txtMaxRetries.Enabled = config.UseMaxRetries;
-            chkUseMaxRetries.CheckedChanged += delegate { txtMaxRetries.Enabled = chkUseMaxRetries.Checked; };
-
-            var lbl3 = new Label(); lbl3.Text = "Ping Targets (Checked in order):"; lbl3.Location = new Point(20, 95); lbl3.AutoSize = true;
-            
-            lstTargets = new ListBox(); lstTargets.Location = new Point(20, 115); lstTargets.Size = new Size(240, 100);
-            foreach (var t in config.PingTargets) lstTargets.Items.Add(t);
-
-            btnMoveUp = new Button(); btnMoveUp.Text = "Up"; btnMoveUp.Location = new Point(270, 115); btnMoveUp.Width = 70;
-            btnMoveUp.Click += delegate {
-                int i = lstTargets.SelectedIndex;
-                if (i > 0) {
-                    object item = lstTargets.SelectedItem;
-                    lstTargets.Items.RemoveAt(i);
-                    lstTargets.Items.Insert(i - 1, item);
-                    lstTargets.SelectedIndex = i - 1;
+            var lblTargets = new Label { Text = L10n.T("Ping targets (checked in order):", "Ping 目標（依序檢查）："), Location = new Point(16, 92), AutoSize = true };
+            lstTargets = new ListBox { Location = new Point(16, 112), Size = new Size(280, 96), IntegralHeight = false };
+            var btnUp = new Button { Text = L10n.T("Up", "上移"), Location = new Point(306, 112), Size = new Size(86, 28) };
+            btnUp.Click += delegate { MoveTarget(-1); };
+            var btnDown = new Button { Text = L10n.T("Down", "下移"), Location = new Point(306, 144), Size = new Size(86, 28) };
+            btnDown.Click += delegate { MoveTarget(1); };
+            var btnAdd = new Button { Text = L10n.T("Add target", "新增目標"), Location = new Point(16, 212), Size = new Size(136, 28) };
+            btnAdd.Click += delegate
+            {
+                using (var dlg = new TargetInputDialog())
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.TargetIP)) lstTargets.Items.Add(dlg.TargetIP);
                 }
             };
+            var btnRemove = new Button { Text = L10n.T("Remove target", "移除目標"), Location = new Point(160, 212), Size = new Size(136, 28) };
+            btnRemove.Click += delegate { if (lstTargets.SelectedIndex >= 0) lstTargets.Items.RemoveAt(lstTargets.SelectedIndex); };
+            grpSettings.Controls.AddRange(new Control[] { lblInterval, nudInterval, chkUseMaxRetries, nudMaxRetries, lblTargets, lstTargets, btnUp, btnDown, btnAdd, btnRemove });
 
-            btnMoveDown = new Button(); btnMoveDown.Text = "Down"; btnMoveDown.Location = new Point(270, 145); btnMoveDown.Width = 70;
-            btnMoveDown.Click += delegate {
-                int i = lstTargets.SelectedIndex;
-                if (i >= 0 && i < lstTargets.Items.Count - 1) {
-                    object item = lstTargets.SelectedItem;
-                    lstTargets.Items.RemoveAt(i);
-                    lstTargets.Items.Insert(i + 1, item);
-                    lstTargets.SelectedIndex = i + 1;
-                }
-            };
-
-            btnAddTarget = new Button(); btnAddTarget.Text = "Add Target"; btnAddTarget.Location = new Point(20, 220); btnAddTarget.Width = 115;
-            btnAddTarget.Click += delegate { 
-                using (TargetInputDialog dlg = new TargetInputDialog()) {
-                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.TargetIP)) {
-                        lstTargets.Items.Add(dlg.TargetIP);
-                    }
-                }
-            };
-
-            btnRemoveTarget = new Button(); btnRemoveTarget.Text = "Remove Target"; btnRemoveTarget.Location = new Point(145, 220); btnRemoveTarget.Width = 115;
-            btnRemoveTarget.Click += delegate { if (lstTargets.SelectedIndex >= 0) lstTargets.Items.RemoveAt(lstTargets.SelectedIndex); };
-
-            grpSettings.Controls.Add(lbl1);
-            grpSettings.Controls.Add(txtInterval);
-            grpSettings.Controls.Add(chkUseMaxRetries);
-            grpSettings.Controls.Add(txtMaxRetries);
-            grpSettings.Controls.Add(lbl3);
-            grpSettings.Controls.Add(lstTargets);
-            grpSettings.Controls.Add(btnAddTarget);
-            grpSettings.Controls.Add(btnRemoveTarget);
-            grpSettings.Controls.Add(btnMoveUp);
-            grpSettings.Controls.Add(btnMoveDown);
-
-            GroupBox grpUpdate = new GroupBox(); grpUpdate.Text = "Updates"; grpUpdate.Location = new Point(20, 320); grpUpdate.Size = new Size(360, 60);
-            var lblUpdate = new Label(); lblUpdate.Text = "Check every (days):"; lblUpdate.Location = new Point(20, 25); lblUpdate.AutoSize = true;
-            txtUpdateDays = new TextBox(); txtUpdateDays.Text = config.UpdateCheckDays.ToString(); txtUpdateDays.Location = new Point(135, 22); txtUpdateDays.Width = 40;
-            btnCheckUpdate = new Button(); btnCheckUpdate.Text = "Check Now"; btnCheckUpdate.Location = new Point(230, 20); btnCheckUpdate.Width = 110;
+            var grpUpdate = new GroupBox { Text = L10n.T("Updates", "更新"), Location = new Point(16, 300), Size = new Size(408, 64) };
+            var lblUpdate = new Label { Text = L10n.T("Check every (days, 0 = each start):", "檢查間隔（天，0 = 每次啟動）："), Location = new Point(16, 29), AutoSize = true };
+            nudUpdateDays = new NumericUpDown { Location = new Point(220, 26), Width = 60, Minimum = 0, Maximum = 365 };
+            btnCheckUpdate = new Button { Text = L10n.T("Check now", "立即檢查"), Location = new Point(296, 23), Size = new Size(96, 28) };
             btnCheckUpdate.Click += delegate { CheckForUpdates(true); };
-            grpUpdate.Controls.Add(lblUpdate);
-            grpUpdate.Controls.Add(txtUpdateDays);
-            grpUpdate.Controls.Add(btnCheckUpdate);
+            grpUpdate.Controls.AddRange(new Control[] { lblUpdate, nudUpdateDays, btnCheckUpdate });
 
-            grpStatus = new GroupBox(); grpStatus.Text = "System Status"; grpStatus.Location = new Point(20, 390); grpStatus.Size = new Size(360, 75);
-            pnlStatusLight = new Panel(); pnlStatusLight.Location = new Point(20, 30); pnlStatusLight.Size = new Size(20, 20); pnlStatusLight.BackColor = Color.Gray;
-            lblStatus = new Label(); lblStatus.Text = "Ready\nLast Checked: N/A\nFailed Retries: 0"; lblStatus.Location = new Point(50, 20); lblStatus.AutoSize = false; lblStatus.Size = new Size(300, 50); lblStatus.ForeColor = Color.DarkSlateGray;
-            grpStatus.Controls.Add(pnlStatusLight);
-            grpStatus.Controls.Add(lblStatus);
+            var grpStatus = new GroupBox { Text = L10n.T("Status", "目前狀態"), Location = new Point(16, 372), Size = new Size(408, 108) };
+            pnlStatusLight = new Panel { Location = new Point(16, 30), Size = new Size(20, 20), BackColor = Color.Gray, BorderStyle = BorderStyle.FixedSingle };
+            lblStatus = new Label { Location = new Point(46, 28), Size = new Size(252, 72), Text = L10n.T("Connecting to the KickFox service...", "正在連線到 KickFox 背景服務...") };
+            btnCheckNow = new Button { Text = L10n.T("Check now", "立即檢查"), Location = new Point(306, 26), Size = new Size(86, 28) };
+            btnCheckNow.Click += delegate { SendCheckNow(); };
+            grpStatus.Controls.AddRange(new Control[] { pnlStatusLight, lblStatus, btnCheckNow });
 
-            btnConfirm = new Button(); btnConfirm.Text = "Confirm"; btnConfirm.Location = new Point(140, 475); btnConfirm.Width = 75; btnConfirm.Height = 30;
-            btnConfirm.Click += delegate { ApplySettings(); this.Close(); };
-
-            btnApply = new Button(); btnApply.Text = "Apply"; btnApply.Location = new Point(225, 475); btnApply.Width = 75; btnApply.Height = 30;
+            var lnkProject = new LinkLabel { Text = "GitHub", Location = new Point(16, 496), AutoSize = true };
+            lnkProject.LinkClicked += delegate { try { Process.Start("https://github.com/" + AppInfo.GitHubRepo); } catch { } };
+            var btnOk = new Button { Text = L10n.T("OK", "確定"), Location = new Point(178, 490), Size = new Size(78, 28) };
+            btnOk.Click += delegate { if (ApplySettings()) Hide(); };
+            var btnApply = new Button { Text = L10n.T("Apply", "套用"), Location = new Point(262, 490), Size = new Size(78, 28) };
             btnApply.Click += delegate { ApplySettings(); };
+            var btnCancel = new Button { Text = L10n.T("Cancel", "取消"), Location = new Point(346, 490), Size = new Size(78, 28) };
+            btnCancel.Click += delegate { Hide(); };
+            CancelButton = btnCancel;
 
-            btnCancel = new Button(); btnCancel.Text = "Cancel"; btnCancel.Location = new Point(310, 475); btnCancel.Width = 75; btnCancel.Height = 30;
-            btnCancel.Click += delegate { LoadConfigToUI(); this.Close(); };
+            Controls.AddRange(new Control[] { chkEnable, grpSettings, grpUpdate, grpStatus, lnkProject, btnOk, btnApply, btnCancel });
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); }
+            };
 
-            this.Controls.Add(chkEnable);
-            this.Controls.Add(grpSettings);
-            this.Controls.Add(grpUpdate);
-            this.Controls.Add(grpStatus);
-            this.Controls.Add(btnConfirm);
-            this.Controls.Add(btnApply);
-            this.Controls.Add(btnCancel);
-
-            this.FormClosing += MonitorForm_FormClosing;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(440, 532);
+            ResumeLayout(false);
+            PerformLayout();
         }
 
+        private void MoveTarget(int delta)
+        {
+            int i = lstTargets.SelectedIndex;
+            int j = i + delta;
+            if (i < 0 || j < 0 || j >= lstTargets.Items.Count) return;
+            object item = lstTargets.Items[i];
+            lstTargets.Items.RemoveAt(i);
+            lstTargets.Items.Insert(j, item);
+            lstTargets.SelectedIndex = j;
+        }
+
+        private void OnSettings(object sender, EventArgs e)
+        {
+            LoadConfigFromService(true);
+            Show();
+            WindowState = FormWindowState.Normal;
+            ShowInTaskbar = true;
+            Activate();
+            PollStatus();
+        }
+
+        /// <summary>Fetches settings from the service and (optionally) fills the settings controls.</summary>
+        private bool LoadConfigFromService(bool fillControls)
+        {
+            Config config = null;
+            try
+            {
+                PipeResponse response = ControlClient.Send("getconfig", ServiceTimeoutMs);
+                if (response.Ok) config = response.Config;
+            }
+            catch { }
+
+            if (config == null)
+            {
+                SetSettingsAvailable(false);
+                return false;
+            }
+
+            serviceConfig = config;
+            if (fillControls) FillControls(config);
+            SetSettingsAvailable(true);
+            return true;
+        }
+
+        private void FillControls(Config config)
+        {
+            chkEnable.Checked = config.IsEnabled;
+            nudInterval.Value = Clamp(config.CheckIntervalSeconds, nudInterval);
+            chkUseMaxRetries.Checked = config.UseMaxRetries;
+            nudMaxRetries.Value = Clamp(config.MaxRetries, nudMaxRetries);
+            nudMaxRetries.Enabled = config.UseMaxRetries;
+            nudUpdateDays.Value = Clamp(config.UpdateCheckDays, nudUpdateDays);
+            lstTargets.Items.Clear();
+            foreach (string t in config.PingTargets) lstTargets.Items.Add(t);
+            grpSettings.Enabled = config.IsEnabled;
+        }
+
+        private static decimal Clamp(int value, NumericUpDown nud)
+        {
+            return Math.Max(nud.Minimum, Math.Min(nud.Maximum, value));
+        }
+
+        private bool ApplySettings()
+        {
+            var config = new Config();
+            config.IsEnabled = chkEnable.Checked;
+            config.CheckIntervalSeconds = (int)nudInterval.Value;
+            config.UseMaxRetries = chkUseMaxRetries.Checked;
+            config.MaxRetries = (int)nudMaxRetries.Value;
+            config.UpdateCheckDays = (int)nudUpdateDays.Value;
+            config.PingTargets = new List<string>();
+            foreach (object item in lstTargets.Items) config.PingTargets.Add(item.ToString());
+
+            var request = new PipeRequest();
+            request.Command = "setconfig";
+            request.Config = config;
+            try
+            {
+                PipeResponse response = ControlClient.Send(request, ServiceTimeoutMs);
+                if (!response.Ok)
+                {
+                    MessageBox.Show(this, L10n.T("Settings were not saved:\n", "設定未儲存：\n") + response.Error, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+                serviceConfig = response.Config;
+                ApplyStatus(response.Status);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, L10n.T("Could not reach the KickFox service:\n", "無法連線到 KickFox 背景服務：\n") + ex.Message, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        private void OnExit(object sender, EventArgs e)
+        {
+            trayIcon.Visible = false;
+            trayIcon.Dispose();
+            Application.Exit();
+        }
+
+        private void RunOnUI(Action action)
+        {
+            if (IsDisposed) return;
+            try
+            {
+                if (InvokeRequired) BeginInvoke(action);
+                else action();
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        private static void TrayLog(string message)
+        {
+            FileLog.Append(Paths.UserLog, message);
+        }
         // ───────────────────────── Auto-update ─────────────────────────
 
         private class ReleaseInfo
@@ -493,34 +651,29 @@ namespace KickFox
             public string SigUrl;
         }
 
-        /// <summary>Swap in an updater that was staged by a previous update (Updater.exe can't overwrite itself).</summary>
-        private void ApplyStagedUpdater()
+        private const string UserKeyPath = @"Software\KickFox";
+
+        private static DateTime GetLastUpdateCheck()
         {
             try
             {
-                string dir = AppDomain.CurrentDomain.BaseDirectory;
-                string staged = Path.Combine(dir, "Updater.new.exe");
-                string current = Path.Combine(dir, "Updater.exe");
-                if (!File.Exists(staged)) return;
-                if (File.Exists(current)) File.Delete(current);
-                File.Move(staged, current);
-                Log("Installed staged Updater.exe.");
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UserKeyPath))
+                {
+                    DateTime t;
+                    if (key != null && DateTime.TryParse(key.GetValue("LastUpdateCheck") as string, out t)) return t;
+                }
             }
-            catch (Exception ex)
-            {
-                Log("Failed to install staged Updater.exe: " + ex.Message);
-            }
+            catch { }
+            return DateTime.MinValue;
         }
 
-        private void RunOnUI(Action action)
+        private static void SetLastUpdateCheck(DateTime value)
         {
-            if (this.IsDisposed) return;
             try
             {
-                if (this.InvokeRequired) this.BeginInvoke(action);
-                else action();
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UserKeyPath)) key.SetValue("LastUpdateCheck", value.ToString("o"));
             }
-            catch (InvalidOperationException) { }
+            catch { }
         }
 
         private static Version ParseVersion(string tag)
@@ -553,12 +706,10 @@ namespace KickFox
             }
 
             var release = new JavaScriptSerializer().DeserializeObject(json) as Dictionary<string, object>;
-            if (release == null || !release.ContainsKey("tag_name"))
-                throw new InvalidDataException("Unexpected response from GitHub.");
+            if (release == null || !release.ContainsKey("tag_name")) throw new InvalidDataException("Unexpected response from GitHub.");
 
             var info = new ReleaseInfo();
             info.Tag = Convert.ToString(release["tag_name"]);
-
             object assets;
             if (release.TryGetValue("assets", out assets) && assets is object[])
             {
@@ -568,7 +719,7 @@ namespace KickFox
                     if (asset == null || !asset.ContainsKey("name") || !asset.ContainsKey("browser_download_url")) continue;
                     string name = Convert.ToString(asset["name"]);
                     string url = Convert.ToString(asset["browser_download_url"]);
-                    // Match exact asset names only — never "the first .zip we happen to see".
+                    // Exact asset names only — never "the first .zip we happen to see".
                     if (name.Equals(AppInfo.UpdateAssetName, StringComparison.OrdinalIgnoreCase)) info.ZipUrl = url;
                     else if (name.Equals(AppInfo.SignatureAssetName, StringComparison.OrdinalIgnoreCase)) info.SigUrl = url;
                 }
@@ -578,20 +729,19 @@ namespace KickFox
 
         private void CheckForUpdates(bool manual)
         {
-            if (!manual && config.UpdateCheckDays > 0)
+            if (!manual)
             {
-                DateTime lastCheck;
-                if (!DateTime.TryParse(config.LastUpdateCheck, out lastCheck)) lastCheck = DateTime.MinValue;
-                if ((DateTime.Now - lastCheck).TotalDays < config.UpdateCheckDays) return;
+                int days = serviceConfig != null ? serviceConfig.UpdateCheckDays : 1;
+                if (days > 0 && (DateTime.Now - GetLastUpdateCheck()).TotalDays < days) return;
             }
 
             if (manual)
             {
-                btnCheckUpdate.Text = "Checking...";
+                btnCheckUpdate.Text = L10n.T("Checking...", "檢查中...");
                 btnCheckUpdate.Enabled = false;
             }
 
-            ThreadPool.QueueUserWorkItem(state =>
+            ThreadPool.QueueUserWorkItem(delegate
             {
                 ReleaseInfo info = null;
                 Exception error = null;
@@ -603,31 +753,29 @@ namespace KickFox
 
         private void OnUpdateCheckCompleted(bool manual, ReleaseInfo info, Exception error)
         {
-            btnCheckUpdate.Text = "Check Now";
+            btnCheckUpdate.Text = L10n.T("Check now", "立即檢查");
             btnCheckUpdate.Enabled = true;
 
             if (error != null)
             {
-                Log("Update check failed: " + error.Message);
-                if (manual) MessageBox.Show(this, "Failed to check for updates: " + error.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                TrayLog("Update check failed: " + error.Message);
+                if (manual) MessageBox.Show(this, L10n.T("Failed to check for updates:\n", "檢查更新失敗：\n") + error.Message, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
-
-            config.LastUpdateCheck = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-            SaveConfig();
+            SetLastUpdateCheck(DateTime.Now);
 
             Version latest = ParseVersion(info.Tag);
             Version current = ParseVersion(AppInfo.Version);
             if (latest == null || current == null || latest <= current)
             {
-                if (manual) MessageBox.Show(this, string.Format("You are using the latest version of KickFox ({0}).", CURRENT_VERSION), "No Updates", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (manual) MessageBox.Show(this, string.Format(L10n.T("You are using the latest version of KickFox ({0}).", "目前已是最新版本（{0}）。"), CURRENT_VERSION), "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
             if (info.ZipUrl == null || info.SigUrl == null)
             {
-                Log(string.Format("Release {0} is missing {1} or {2}; skipping auto-update.", info.Tag, AppInfo.UpdateAssetName, AppInfo.SignatureAssetName));
-                if (manual) MessageBox.Show(this, string.Format("KickFox {0} is available, but it cannot be installed automatically.\n\nPlease download the installer from:\nhttps://github.com/{1}/releases/latest", info.Tag, AppInfo.GitHubRepo), "Update Available", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                TrayLog(string.Format("Release {0} is missing {1} or {2}; skipping auto-update.", info.Tag, AppInfo.UpdateAssetName, AppInfo.SignatureAssetName));
+                if (manual) MessageBox.Show(this, string.Format(L10n.T("KickFox {0} is available, but it can't be installed automatically.\n\nPlease download the installer from:\nhttps://github.com/{1}/releases/latest", "KickFox {0} 已推出，但無法自動安裝。\n\n請到以下網址下載安裝程式：\nhttps://github.com/{1}/releases/latest"), info.Tag, AppInfo.GitHubRepo), "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
@@ -637,14 +785,14 @@ namespace KickFox
         private void PromptUpdate(ReleaseInfo info)
         {
             DialogResult result = MessageBox.Show(
-                string.Format("A new version of KickFox ({0}) is available. You are using {1}.\n\nDownload and install it now?", info.Tag, CURRENT_VERSION),
-                "Update Available", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                string.Format(L10n.T("KickFox {0} is available (you have {1}).\n\nDownload and install it now?", "KickFox {0} 已推出（目前版本 {1}）。\n\n要現在下載並安裝嗎？"), info.Tag, CURRENT_VERSION),
+                "KickFox", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
             if (result != DialogResult.Yes) return;
 
-            btnCheckUpdate.Text = "Downloading...";
+            btnCheckUpdate.Text = L10n.T("Downloading...", "下載中...");
             btnCheckUpdate.Enabled = false;
 
-            ThreadPool.QueueUserWorkItem(state =>
+            ThreadPool.QueueUserWorkItem(delegate
             {
                 string dir = Path.Combine(Path.GetTempPath(), "KickFoxDownload");
                 string zipPath = Path.Combine(dir, AppInfo.UpdateAssetName);
@@ -659,13 +807,13 @@ namespace KickFox
                     string reason;
                     if (!UpdateVerifier.Verify(zipPath, sigPath, out reason))
                     {
-                        error = "The downloaded update failed signature verification and was discarded.\n\n" + reason;
+                        error = L10n.T("The downloaded update failed signature verification and was discarded.\n\n", "下載的更新未通過簽章驗證，已刪除。\n\n") + reason;
                         try { File.Delete(zipPath); File.Delete(sigPath); } catch { }
                     }
                 }
                 catch (Exception ex)
                 {
-                    error = "Download failed: " + ex.Message;
+                    error = L10n.T("Download failed: ", "下載失敗：") + ex.Message;
                 }
                 RunOnUI(delegate { OnUpdateDownloaded(info, zipPath, sigPath, error); });
             });
@@ -673,397 +821,61 @@ namespace KickFox
 
         private void OnUpdateDownloaded(ReleaseInfo info, string zipPath, string sigPath, string error)
         {
-            btnCheckUpdate.Text = "Check Now";
+            btnCheckUpdate.Text = L10n.T("Check now", "立即檢查");
             btnCheckUpdate.Enabled = true;
 
             if (error != null)
             {
-                Log(error.Replace("\n", " "));
-                MessageBox.Show(error, "Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                TrayLog(error.Replace("\n", " "));
+                MessageBox.Show(error, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
             string updaterPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Updater.exe");
             if (!File.Exists(updaterPath))
             {
-                MessageBox.Show("Updater.exe not found! Please reinstall KickFox from GitHub.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(L10n.T("Updater.exe not found. Please reinstall KickFox from GitHub.", "找不到 Updater.exe，請從 GitHub 重新安裝 KickFox。"), "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
 
+            Process updater;
             try
             {
                 var psi = new ProcessStartInfo(updaterPath, string.Format("\"{0}\" \"{1}\"", zipPath, sigPath));
                 psi.UseShellExecute = true;
-                psi.Verb = "runas";
+                psi.Verb = "runas"; // installing into Program Files needs one UAC confirmation
+                updater = Process.Start(psi);
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode != 1223) // 1223 = user cancelled the UAC prompt
+                    MessageBox.Show(L10n.T("Could not start the updater: ", "無法啟動更新程式：") + ex.Message, "KickFox", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            TrayLog("Signature verified. Handing over to Updater.exe for " + info.Tag);
+            if (updater != null) SpawnRelauncher(updater.Id);
+            OnExit(null, null); // release KickFox.exe so the updater can replace it
+        }
+
+        /// <summary>Restarts the tray (unelevated, as this user) once the elevated updater has finished.</summary>
+        private static void SpawnRelauncher(int updaterPid)
+        {
+            try
+            {
+                string exe = Application.ExecutablePath.Replace("'", "''");
+                string command = string.Format(
+                    "$p = {0}; while (Get-Process -Id $p -ErrorAction SilentlyContinue) {{ Start-Sleep -Seconds 1 }}; Start-Process -FilePath '{1}' -ArgumentList '--tray'",
+                    updaterPid, exe);
+                var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + command + "\"");
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
                 Process.Start(psi);
-                Log("Signature verified. Handing over to Updater.exe for " + info.Tag);
-                OnExit(null, null); // Updater waits for this process to exit, then restarts KickFox.
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Could not start the updater: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                TrayLog("Could not schedule tray restart: " + ex.Message);
             }
-        }
-        private void LoadConfigToUI()
-        {
-            txtInterval.Text = config.CheckIntervalSeconds.ToString();
-            chkUseMaxRetries.Checked = config.UseMaxRetries;
-            txtMaxRetries.Text = config.MaxRetries.ToString();
-            txtUpdateDays.Text = config.UpdateCheckDays.ToString();
-            lstTargets.Items.Clear();
-            foreach (var t in config.PingTargets) lstTargets.Items.Add(t);
-            chkEnable.Checked = config.IsEnabled;
-            grpSettings.Enabled = config.IsEnabled;
-        }
-
-        private void ApplySettings()
-        {
-            int interval;
-            int retries;
-            int uDays;
-            if (int.TryParse(txtInterval.Text, out interval) && interval > 0) config.CheckIntervalSeconds = interval;
-            if (int.TryParse(txtUpdateDays.Text, out uDays) && uDays >= 0) config.UpdateCheckDays = uDays;
-            
-            config.UseMaxRetries = chkUseMaxRetries.Checked;
-            if (int.TryParse(txtMaxRetries.Text, out retries) && retries >= 0) config.MaxRetries = retries;
-            
-            config.PingTargets.Clear();
-            foreach (var item in lstTargets.Items) config.PingTargets.Add(item.ToString());
-            
-            config.IsEnabled = chkEnable.Checked;
-            SaveConfig();
-            
-            monitorTimer.Interval = config.CheckIntervalSeconds * 1000;
-            
-            if (!config.IsEnabled)
-            {
-                UpdateStatusUI(Color.Gray, "Monitoring is Disabled.");
-                SetTrayState("Paused", "KickFox: 監控已停用");
-            }
-            else
-            {
-                UpdateStatusUI(Color.LimeGreen, "Monitoring is Enabled. Waiting for next tick...");
-                SetTrayState("Normal", "KickFox: 等待首次檢查中...");
-            }
-        }
-
-        private void InitializeTray()
-        {
-            trayMenu = new ContextMenu();
-            trayMenu.MenuItems.Add("Settings", OnSettings);
-            trayMenu.MenuItems.Add("-");
-            trayMenu.MenuItems.Add("Exit Monitor", OnExit);
-
-            trayIcon = new NotifyIcon();
-            trayIcon.ContextMenu = trayMenu;
-            trayIcon.Visible = true;
-            trayIcon.DoubleClick += OnSettings;
-            
-            SetTrayState("Normal", "KickFox: 啟動中...");
-        }
-
-        private void InitializeTimer()
-        {
-            monitorTimer = new System.Windows.Forms.Timer();
-            monitorTimer.Interval = config.CheckIntervalSeconds * 1000;
-            monitorTimer.Tick += MonitorTimer_Tick;
-            monitorTimer.Start();
-            SystemEvents.PowerModeChanged += OnPowerModeChanged;
-            
-            if (!config.IsEnabled)
-            {
-                UpdateStatusUI(Color.Gray, "Monitoring is Disabled.");
-                SetTrayState("Paused", "KickFox: 監控已停用");
-            }
-            else
-            {
-                UpdateStatusUI(Color.LimeGreen, "Monitoring started.");
-                Log("Monitoring started.");
-            }
-        }
-
-        // ───────────────────────── Connectivity monitoring ─────────────────────────
-
-        private enum Diagnosis { Online, WifiProblem, UpstreamViaWifi, UpstreamViaWired }
-
-        // A check only counts as "offline" after ConfirmRounds consecutive failed ping rounds,
-        // ConfirmDelayMs apart. This filters out momentary packet loss.
-        private const int ConfirmRounds = 3;
-        private const int ConfirmDelayMs = 5000;
-        // After waking from sleep, Wi-Fi needs time to reassociate; don't mistake that for an outage.
-        private const int ResumeGraceSeconds = 60;
-
-        private Diagnosis lastDiagnosis = Diagnosis.Online;
-        private DateTime resumeGraceUntil = DateTime.MinValue;
-
-        [DllImport("iphlpapi.dll", ExactSpelling = true)]
-        private static extern int SendARP(uint destIp, uint srcIp, byte[] macAddr, ref uint physicalAddrLen);
-
-        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
-        {
-            if (e.Mode == PowerModes.Resume)
-            {
-                resumeGraceUntil = DateTime.Now.AddSeconds(ResumeGraceSeconds);
-                Log(string.Format("System resumed from sleep. Skipping checks for {0}s while Wi-Fi reconnects.", ResumeGraceSeconds));
-            }
-        }
-
-        private void MonitorTimer_Tick(object sender, EventArgs e)
-        {
-            if (!config.IsEnabled) return;
-            if (isChecking) return;
-            if (DateTime.Now < resumeGraceUntil) return;
-
-            if (isSleeping)
-            {
-                if (DateTime.Now >= sleepUntil)
-                {
-                    isSleeping = false;
-                    consecutiveFailures = 0;
-                    Log("Wake up from sleep mode. Resuming checks.");
-                }
-                else
-                {
-                    UpdateStatusUI(Color.Red, string.Format("Sleeping until {0} due to max retries...", sleepUntil.ToShortTimeString()));
-                    return;
-                }
-            }
-
-            isChecking = true;
-            ThreadPool.QueueUserWorkItem(CheckConnection);
-        }
-
-        private bool PingAnyTarget(out long roundTrip)
-        {
-            roundTrip = 0;
-            foreach (string target in config.PingTargets.ToArray()) // snapshot: the list can be edited on the UI thread
-            {
-                try
-                {
-                    using (Ping ping = new Ping())
-                    {
-                        PingReply reply = ping.Send(target.Trim(), 2000);
-                        if (reply.Status == IPStatus.Success)
-                        {
-                            roundTrip = reply.RoundtripTime;
-                            return true;
-                        }
-                    }
-                }
-                catch { }
-            }
-            return false;
-        }
-
-        private static bool IsVirtualAdapter(NetworkInterface ni)
-        {
-            string text = (ni.Description + " " + ni.Name).ToLowerInvariant();
-            foreach (string keyword in new[] { "virtual", "hyper-v", "vmware", "virtualbox", "vpn", "tap-", "wintun", "wireguard", "tailscale", "zerotier", "bluetooth", "loopback" })
-            {
-                if (text.Contains(keyword)) return true;
-            }
-            return false;
-        }
-
-        private static bool IsGatewayReachable(IPAddress gateway)
-        {
-            try
-            {
-                using (Ping ping = new Ping())
-                {
-                    if (ping.Send(gateway, 1000).Status == IPStatus.Success) return true;
-                }
-            }
-            catch { }
-
-            try
-            {
-                // Many routers ignore ICMP. An ARP reply still proves the link to the router works.
-                byte[] mac = new byte[6];
-                uint length = (uint)mac.Length;
-                uint destination = BitConverter.ToUInt32(gateway.GetAddressBytes(), 0);
-                if (SendARP(destination, 0, mac, ref length) == 0 && length > 0) return true;
-            }
-            catch { }
-            return false;
-        }
-
-        /// <summary>
-        /// Internet is unreachable — figure out whether restarting Wi-Fi can actually help.
-        /// </summary>
-        private Diagnosis Diagnose()
-        {
-            bool wifiUp = false;
-            bool wiredUp = false;
-            var wifiGateways = new List<IPAddress>();
-
-            foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (ni.OperationalStatus != OperationalStatus.Up || IsVirtualAdapter(ni)) continue;
-
-                var gateways = new List<IPAddress>();
-                foreach (GatewayIPAddressInformation g in ni.GetIPProperties().GatewayAddresses)
-                {
-                    if (g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)) gateways.Add(g.Address);
-                }
-
-                switch (ni.NetworkInterfaceType)
-                {
-                    case NetworkInterfaceType.Wireless80211:
-                        wifiUp = true;
-                        wifiGateways.AddRange(gateways);
-                        break;
-                    case NetworkInterfaceType.Ethernet:
-                    case NetworkInterfaceType.GigabitEthernet:
-                    case NetworkInterfaceType.FastEthernetT:
-                    case NetworkInterfaceType.FastEthernetFx:
-                        if (gateways.Count > 0) wiredUp = true;
-                        break;
-                }
-            }
-
-            // Wi-Fi is associated and the router answers: the problem is upstream (modem / ISP).
-            if (wifiUp && wifiGateways.Exists(IsGatewayReachable)) return Diagnosis.UpstreamViaWifi;
-            // Connected by cable and Wi-Fi isn't in use: kicking Wi-Fi can't help.
-            if (!wifiUp && wiredUp) return Diagnosis.UpstreamViaWired;
-            // Not associated, no DHCP gateway, or router unreachable over Wi-Fi.
-            return Diagnosis.WifiProblem;
-        }
-
-        private void CheckConnection(object state)
-        {
-            try
-            {
-                long pingTime;
-                bool isOnline = PingAnyTarget(out pingTime);
-                for (int round = 1; !isOnline && round < ConfirmRounds; round++)
-                {
-                    Thread.Sleep(ConfirmDelayMs);
-                    isOnline = PingAnyTarget(out pingTime);
-                }
-
-                if (isOnline)
-                {
-                    if (lastDiagnosis != Diagnosis.Online) Log("Network connection restored.");
-                    lastDiagnosis = Diagnosis.Online;
-                    consecutiveFailures = 0;
-                    UpdateStatusUI(Color.LimeGreen, "Network is online");
-                    long shownPing = pingTime;
-                    RunOnUI(delegate { SetTrayState("Normal", string.Format("KickFox: 連線正常 (Ping: {0}ms)", shownPing)); });
-                    return;
-                }
-
-                Diagnosis diagnosis = Diagnose();
-                bool changed = diagnosis != lastDiagnosis;
-                lastDiagnosis = diagnosis;
-
-                if (diagnosis == Diagnosis.UpstreamViaWifi)
-                {
-                    if (changed) Log("Internet unreachable, but Wi-Fi and router are fine (modem/ISP issue). Adapter NOT restarted.");
-                    UpdateStatusUI(Color.Orange, "Internet down, router reachable.\nLikely a modem/ISP issue - Wi-Fi not restarted.");
-                    RunOnUI(delegate { SetTrayState("Fatal", "KickFox: Wi-Fi 正常但外網中斷，請檢查數據機/ISP"); });
-                    return;
-                }
-
-                if (diagnosis == Diagnosis.UpstreamViaWired)
-                {
-                    if (changed) Log("Internet unreachable on a wired connection. Wi-Fi NOT restarted.");
-                    UpdateStatusUI(Color.Orange, "Internet down on wired connection.\nWi-Fi not restarted.");
-                    RunOnUI(delegate { SetTrayState("Fatal", "KickFox: 有線網路外網中斷，未重啟 Wi-Fi"); });
-                    return;
-                }
-
-                // The Wi-Fi link itself is broken: this is what kicking is for.
-                consecutiveFailures++;
-                string failMsg = string.Format("Wi-Fi link problem (not connected or router unreachable). Kick attempt {0}", consecutiveFailures);
-                if (config.UseMaxRetries) failMsg += string.Format("/{0}", config.MaxRetries);
-                Log(failMsg);
-
-                if (config.UseMaxRetries && consecutiveFailures > config.MaxRetries)
-                {
-                    isSleeping = true;
-                    sleepUntil = DateTime.Now.AddMinutes(30);
-                    UpdateStatusUI(Color.Red, "Max retries reached. Sleeping for 30 mins.");
-                    Log("Max retries reached. Entering sleep mode for 30 mins to prevent infinite loops.");
-                    RunOnUI(delegate { SetTrayState("Fatal", "KickFox: 重啟失敗，請檢查實體數據機或線路"); });
-                }
-                else
-                {
-                    UpdateStatusUI(Color.Gold, "Restarting adapter...");
-                    RunOnUI(delegate { SetTrayState("Kick", "KickFox: 偵測到斷線，正在踢醒網卡..."); });
-                    RestartWifi();
-                }
-            }
-            finally
-            {
-                isChecking = false;
-            }
-        }
-
-        private void RestartWifi()
-        {
-            Log("Restarting Wi-Fi adapters...");
-            // Only adapters that are enabled: never turn on a Wi-Fi adapter the user disabled on purpose.
-            string psScript = @"Get-NetAdapter | Where-Object { $_.PhysicalMediaType -match '802.11' -and $_.Status -ne 'Disabled' -and $_.Status -ne 'Not Present' } | ForEach-Object { Disable-NetAdapter -Name $_.Name -Confirm:$false; Start-Sleep 5; Enable-NetAdapter -Name $_.Name -Confirm:$false }";
-
-            ProcessStartInfo psi = new ProcessStartInfo();
-            psi.FileName = "powershell.exe";
-            psi.Arguments = string.Format("-NoProfile -WindowStyle Hidden -Command \"{0}\"", psScript);
-            psi.CreateNoWindow = true;
-            psi.UseShellExecute = false;
-
-            try
-            {
-                using (Process p = Process.Start(psi))
-                {
-                    p.WaitForExit();
-                }
-                UpdateStatusUI(Color.Gold, "Wi-Fi restarted. Waiting 20s...");
-                Log("Wi-Fi restarted. Waiting 20s for reconnection...");
-                Thread.Sleep(20000);
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to execute restart command: " + ex.Message);
-            }
-        }
-        private void MonitorForm_FormClosing(object sender, FormClosingEventArgs e)
-        {
-            if (e.CloseReason == CloseReason.UserClosing)
-            {
-                e.Cancel = true;
-                this.Hide();
-                this.ShowInTaskbar = false;
-            }
-        }
-
-        protected override void OnLoad(EventArgs e)
-        {
-            base.OnLoad(e);
-            if (this.WindowState == FormWindowState.Minimized)
-            {
-                this.Hide();
-                this.ShowInTaskbar = false;
-            }
-
-            // Window handle now exists, so background results can be marshalled back safely.
-            CheckForUpdates(false);
-        }
-
-        private void OnSettings(object sender, EventArgs e)
-        {
-            LoadConfigToUI();
-            this.Show();
-            this.WindowState = FormWindowState.Normal;
-            this.ShowInTaskbar = true;
-            this.Activate();
-        }
-
-        private void OnExit(object sender, EventArgs e)
-        {
-            SystemEvents.PowerModeChanged -= OnPowerModeChanged; // static event: must unsubscribe
-            trayIcon.Visible = false;
-            Application.Exit();
         }
     }
 }

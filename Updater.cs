@@ -9,29 +9,23 @@ using KickFox;
 namespace KickFoxUpdater
 {
     /// <summary>
-    /// Usage: Updater.exe "path\to\Update.zip" "path\to\Update.zip.sig"
+    /// Usage (elevated): Updater.exe "path\to\Update.zip" "path\to\Update.zip.sig"
     ///
     /// 1. Verifies the package signature (refuses unsigned / tampered packages).
-    /// 2. Waits for KickFox.exe to exit (aborts if it never does).
+    /// 2. Stops the KickFox service and waits for every KickFox binary to be released.
     /// 3. Backs up every file it is about to overwrite, then copies the new files.
     /// 4. On any failure, restores the backup.
-    /// 5. Always restarts KickFox afterwards, so monitoring never silently disappears.
+    /// 5. Always starts the service again, so monitoring never silently disappears.
+    ///    (The tray app is restarted by a helper the tray spawns before it exits.)
     ///
-    /// Updater.exe cannot overwrite itself while running, so a new updater ships as
-    /// "Updater.new.exe" and KickFox.exe swaps it in on its next start.
+    /// Updater.exe can't overwrite itself while running, so a new updater is staged as
+    /// "Updater.new.exe" and the service swaps it in when it starts.
     /// </summary>
     class Program
     {
-        static string logPath;
-
         static int Main(string[] args)
         {
-            string appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "KickFox");
-            try { Directory.CreateDirectory(appData); } catch { }
-            logPath = Path.Combine(appData, "updater_log.txt");
-
             string installDir = AppDomain.CurrentDomain.BaseDirectory;
-            string mainExePath = Path.Combine(installDir, "KickFox.exe");
 
             if (args.Length < 2)
             {
@@ -47,15 +41,27 @@ namespace KickFoxUpdater
             if (!UpdateVerifier.Verify(zipPath, sigPath, out reason))
             {
                 Log("Signature verification FAILED: " + reason + " Update aborted.");
-                RestartMainApp(mainExePath);
                 return 2;
             }
             Log("Signature verified.");
 
-            if (!WaitForUnlock(mainExePath, 30))
+            try { ServiceSetup.StopService(); Log("Service stopped."); }
+            catch (Exception ex) { Log("Could not stop the service: " + ex.Message); }
+
+            string[] binaries = { "KickFox.exe", "KickFoxService.exe" };
+            if (!WaitForUnlock(installDir, binaries, 20))
             {
-                Log("KickFox.exe is still running after 30s. Update aborted, nothing was changed.");
-                return 3;
+                // Tray icons of other signed-in users may still be running.
+                foreach (Process p in Process.GetProcessesByName("KickFox"))
+                {
+                    try { p.Kill(); p.WaitForExit(5000); } catch { }
+                }
+                if (!WaitForUnlock(installDir, binaries, 10))
+                {
+                    Log("KickFox binaries are still in use. Update aborted, nothing was changed.");
+                    StartServiceSafe(installDir);
+                    return 3;
+                }
             }
 
             string workDir = Path.Combine(Path.GetTempPath(), "KickFoxUpdate_" + Guid.NewGuid().ToString("N"));
@@ -75,7 +81,7 @@ namespace KickFoxUpdater
                 {
                     string relativePath = newPath.Substring(extractDir.Length).TrimStart('\\', '/');
 
-                    // Never overwrite the running updater; stage it for KickFox.exe to swap in.
+                    // Never overwrite the running updater; stage it for the service to swap in.
                     if (Path.GetFileName(relativePath).Equals("Updater.exe", StringComparison.OrdinalIgnoreCase))
                     {
                         relativePath = Path.Combine(Path.GetDirectoryName(relativePath), "Updater.new.exe");
@@ -114,9 +120,24 @@ namespace KickFoxUpdater
                 try { Directory.Delete(workDir, true); } catch { }
                 try { File.Delete(zipPath); } catch { }
                 try { File.Delete(sigPath); } catch { }
-                RestartMainApp(mainExePath);
+                StartServiceSafe(installDir);
             }
             return exitCode;
+        }
+
+        static void StartServiceSafe(string installDir)
+        {
+            try
+            {
+                // Re-register as well: keeps the service path, recovery options and tray autostart current.
+                ServiceSetup.InstallOrUpdate(installDir);
+                ServiceSetup.StartService();
+                Log("Service started.");
+            }
+            catch (Exception ex)
+            {
+                Log("Failed to start the service: " + ex.Message);
+            }
         }
 
         static void Rollback(string installDir, string backupDir, List<string> replaced, List<string> created)
@@ -132,30 +153,19 @@ namespace KickFoxUpdater
             }
         }
 
-        static void RestartMainApp(string mainExePath)
+        static bool WaitForUnlock(string dir, string[] files, int seconds)
         {
-            try
+            for (int i = 0; i <= seconds; i++)
             {
-                if (File.Exists(mainExePath) && Process.GetProcessesByName("KickFox").Length == 0)
+                bool anyLocked = false;
+                foreach (string f in files)
                 {
-                    Process.Start(mainExePath, "--tray");
-                    Log("KickFox restarted.");
+                    if (IsFileLocked(Path.Combine(dir, f))) { anyLocked = true; break; }
                 }
+                if (!anyLocked) return true;
+                if (i < seconds) Thread.Sleep(1000);
             }
-            catch (Exception ex)
-            {
-                Log("Failed to restart KickFox: " + ex.Message);
-            }
-        }
-
-        static bool WaitForUnlock(string file, int seconds)
-        {
-            for (int i = 0; i < seconds; i++)
-            {
-                if (!IsFileLocked(file)) return true;
-                Thread.Sleep(1000);
-            }
-            return !IsFileLocked(file);
+            return false;
         }
 
         static bool IsFileLocked(string file)
@@ -174,8 +184,7 @@ namespace KickFoxUpdater
 
         static void Log(string message)
         {
-            try { File.AppendAllText(logPath, string.Format("{0:yyyy-MM-dd HH:mm:ss} - {1}{2}", DateTime.Now, message, Environment.NewLine)); }
-            catch { }
+            FileLog.Append(Paths.UpdaterLog, message);
         }
     }
 }
