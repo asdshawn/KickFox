@@ -23,6 +23,31 @@ namespace KickFoxUpdater
     /// </summary>
     internal class Program
     {
+        internal static bool IsSafeExtractPath(string installDir, string destPath)
+        {
+            if (string.IsNullOrEmpty(installDir) || string.IsNullOrEmpty(destPath)) return false;
+            string root = Path.GetFullPath(installDir).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            string fullDest = Path.GetFullPath(destPath);
+            return fullDest.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string CreateStagingDir()
+        {
+            string name = "UpdateStage_" + Guid.NewGuid().ToString("N");
+            try
+            {
+                string protectedDir = Path.Combine(Paths.DataDir, name);
+                Directory.CreateDirectory(protectedDir);
+                return protectedDir;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                string fallback = Path.Combine(Path.GetTempPath(), "KickFoxStage_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(fallback);
+                return fallback;
+            }
+        }
+
         internal static int Main(string[] args)
         {
             string installDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -33,14 +58,37 @@ namespace KickFoxUpdater
                 return 1;
             }
 
-            string zipPath = args[0];
-            string sigPath = args[1];
-            Log(string.Format("Updater {0} started. Package: {1}", AppInfo.Version, zipPath));
+            string origZipPath = args[0];
+            string origSigPath = args[1];
+            string zipPath = origZipPath;
+            string sigPath = origSigPath;
+            string stageDir = null;
+            Log(string.Format("Updater {0} started. Package: {1}", AppInfo.Version, origZipPath));
+
+            // Copy inputs into a protected staging folder before verifying to prevent TOCTOU swaps in %TEMP%.
+            if (File.Exists(origZipPath) && File.Exists(origSigPath))
+            {
+                try
+                {
+                    stageDir = CreateStagingDir();
+                    zipPath = Path.Combine(stageDir, "Update.zip");
+                    sigPath = Path.Combine(stageDir, "Update.zip.sig");
+                    File.Copy(origZipPath, zipPath, true);
+                    File.Copy(origSigPath, sigPath, true);
+                }
+                catch (Exception ex)
+                {
+                    Log("Failed to stage update files: " + ex.Message);
+                    if (stageDir != null) { try { Directory.Delete(stageDir, true); } catch { } }
+                    return 2;
+                }
+            }
 
             string reason;
             if (!UpdateVerifier.Verify(zipPath, sigPath, out reason))
             {
                 Log("Signature verification FAILED: " + reason + " Update aborted.");
+                if (stageDir != null) { try { Directory.Delete(stageDir, true); } catch { } }
                 return 2;
             }
             Log("Signature verified.");
@@ -59,6 +107,7 @@ namespace KickFoxUpdater
                 if (!WaitForUnlock(installDir, binaries, 10))
                 {
                     Log("KickFox binaries are still in use. Update aborted, nothing was changed.");
+                    if (stageDir != null) { try { Directory.Delete(stageDir, true); } catch { } }
                     StartServiceSafe(installDir);
                     return 3;
                 }
@@ -88,6 +137,10 @@ namespace KickFoxUpdater
                     }
 
                     string destPath = Path.Combine(installDir, relativePath);
+                    if (!IsSafeExtractPath(installDir, destPath))
+                    {
+                        throw new InvalidDataException("Blocked unsafe path in update archive: " + relativePath);
+                    }
                     string destDir = Path.GetDirectoryName(destPath);
                     if (!Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
 
@@ -118,8 +171,9 @@ namespace KickFoxUpdater
             finally
             {
                 try { Directory.Delete(workDir, true); } catch { }
-                try { File.Delete(zipPath); } catch { }
-                try { File.Delete(sigPath); } catch { }
+                if (stageDir != null) { try { Directory.Delete(stageDir, true); } catch { } }
+                try { File.Delete(origZipPath); } catch { }
+                try { File.Delete(origSigPath); } catch { }
                 StartServiceSafe(installDir);
             }
             return exitCode;

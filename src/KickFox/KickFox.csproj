@@ -18,6 +18,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\AppVersion.cs" Link="Shared\AppVersion.cs" />
     <Compile Include="..\Shared\Shared.cs" Link="Shared\Shared.cs" />
+    <Compile Include="..\Shared\Telemetry.cs" Link="Shared\Telemetry.cs" />
     <Compile Include="..\Shared\ServiceSetup.cs" Link="Shared\ServiceSetup.cs" />
     <Compile Include="..\Shared\UpdateVerifier.cs" Link="Shared\UpdateVerifier.cs" />
   </ItemGroup>

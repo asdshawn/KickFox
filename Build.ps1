@@ -70,7 +70,7 @@ else {
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $($cscArgs[-1])" }
     }
 
-    $common  = "$sharedDir\AppVersion.cs", "$sharedDir\Shared.cs"
+    $common  = "$sharedDir\AppVersion.cs", "$sharedDir\Shared.cs", "$sharedDir\Telemetry.cs"
     $setup   = "$sharedDir\ServiceSetup.cs"
     $refs    = "/r:System.Web.Extensions.dll", "/r:System.ServiceProcess.dll"
     $icons   = "IconNormal.ico", "IconKickA.ico", "IconKickB.ico", "IconFatal.ico" | ForEach-Object { "/res:$sharedDir\$_,$_" }
@@ -82,12 +82,12 @@ else {
     $builtUninstaller = Join-Path $binOut "KickFoxUninstaller.exe"
     $builtInstaller   = Join-Path $binOut "KickFoxInstaller.exe"
 
-    Write-Host "Compiling KickFox.exe (tray, unelevated)..."
+    Write-Host "Compiling KickFox.exe (dashboard & tray, unelevated)..."
     Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:$sharedDir\User.manifest", "/res:$publicKeyPath,UpdatePublicKey.xml") + $refs + $icons +
-                @("/out:$builtKickFox") + $common + @($setup, "$sharedDir\UpdateVerifier.cs", "src\KickFox\KickFoxApp.cs"))
+                @("/out:$builtKickFox") + $common + @($setup, "$sharedDir\UpdateVerifier.cs", "src\KickFox\DashboardControls.cs", "src\KickFox\KickFoxApp.cs"))
 
     Write-Host "Compiling KickFoxService.exe (Windows service)..."
-    Invoke-Csc (@("/target:exe", $winIcon) + $refs + @("/out:$builtService") + $common + @("src\KickFoxService\KickFoxService.cs"))
+    Invoke-Csc (@("/target:exe", $winIcon, "/r:System.Management.dll") + $refs + @("/out:$builtService") + $common + @("src\KickFoxService\NativeNetwork.cs", "src\KickFoxService\KickFoxService.cs"))
 
     Write-Host "Compiling Updater.exe..."
     Invoke-Csc (@("/target:winexe", $winIcon, "/win32manifest:$sharedDir\Admin.manifest", "/res:$publicKeyPath,UpdatePublicKey.xml",

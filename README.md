@@ -4,22 +4,21 @@
 
 <h1 align="center">KickFox</h1>
 <p align="center">
-  A lightweight Windows utility that detects a stuck Wi-Fi link and automatically restarts your wireless adapter.<br>
+  An autonomous Windows background service that senses Wi-Fi, gateway, DNS, and ISP health — self-healing stuck wireless links and presenting a clean, read-only status &amp; telemetry dashboard.<br>
   <a href="https://github.com/asdshawn/KickFox/actions/workflows/ci.yml"><img src="https://github.com/asdshawn/KickFox/actions/workflows/ci.yml/badge.svg" alt="CI &amp; Release"></a>
 </p>
 
 ## Features
-- **Privilege-separated architecture** – `KickFoxService.exe` runs as a Windows service (`LocalSystem`) to monitor connectivity and restart adapters, while `KickFox.exe` runs as a regular, non-elevated tray app (no UAC prompt when opening Settings) and talks to the service over a restricted named pipe.
-- **Event-driven + periodic checks, with TCP fallback** – reacts immediately to `NetworkChange` events as well as a configurable poll interval (default 60 s). Pings an ordered list of targets (`8.8.8.8`, `1.1.1.1`, `168.95.1.1`) and falls back to parallel TCP port 443 probes on networks that block ICMP. An outage is only confirmed after 3 failed rounds (5 s apart), ignoring brief packet loss.
-- **Smart diagnosis** – before kicking, KickFox checks whether your router is still reachable (ICMP, then ARP):
-  - Router reachable → the problem is your modem/ISP, so Wi-Fi is **not** restarted.
-  - On a wired connection → Wi-Fi is **not** restarted.
-  - Wi-Fi disconnected or router unreachable → the Wi-Fi adapter is kicked.
-- **Respectful kicking** – only enabled Wi-Fi adapters are restarted; an adapter you disabled manually stays disabled.
-- **Sleep aware** – checks pause for 60 s after the PC resumes from sleep while Wi-Fi reconnects naturally.
-- **Retry limit** – after the configured number of failed kicks it pauses for 30 minutes instead of looping forever.
-- **Crisp, localized tray UI** – DPI-aware settings window, animated tray icon (normal / kicking / failed / greyed-out paused states with live ping in the tooltip), and automatic Traditional Chinese (`zh-*`) / English UI.
-- **Signed auto-update with rollback** – checks GitHub Releases, verifies RSA-3072 + SHA-256 signatures twice (before elevation and inside `Updater.exe`), backs up existing binaries, rolls back on failure, and keeps the background service running.
+- **Privilege-separated architecture** – `KickFoxService.exe` runs as a Windows service (`LocalSystem`) to monitor connectivity, record telemetry, and perform self-healing, while `KickFox.exe` runs as a regular, non-elevated tray app and dashboard (no UAC prompt needed).
+- **Multi-dimensional passive sensing (zero active-scan jitter)** – tracks Wi-Fi link attributes via cached `wlanapi.dll` beacon tables (`SSID`, `BSSID`, `Band`, `Channel`, `RSSI dBm`, `PHY`, `Rx/Tx Mbps`), gateway reachability & RTT (ICMP + ARP fallback), external latency / jitter / packet loss (with parallel TCP port 443 fallback), system DNS health (raw UDP/53 + OS resolver fallback), and HTTP NCSI captive portal detection.
+- **3-stage escalating native self-healing (zero `powershell.exe`)** –
+  - **Level 1 (0 s disruption):** flushes the Windows DNS resolver cache via `dnsapi.dll` when system DNS stalls while IP connectivity is healthy.
+  - **Level 2 (~2 s reconnect):** uses native `WlanDisconnect` / `WlanConnect` for fast recovery on first outage, severe zombie packet loss, or sticky weak-signal roaming.
+  - **Level 3 (~20 s reset):** falls back to in-process WMI (`MSFT_NetAdapter`, with `netsh` backup) to restart only user-enabled physical Wi-Fi adapters when L2 fails.
+- **Smart outage diagnosis & safety guards** – distinguishes Wi-Fi failures from modem/ISP outages, wired connections, and hotel/campus captive portal login pages; suppresses disruptive restarts while a Windows Mobile Hotspot is active or during heavy real-time traffic; obeys sleep-resume grace periods (60 s) and retry limits (30 min pause).
+- **Bounded 7-day local blackbox** – stores time-series telemetry samples and up to 500 structured diagnostic/self-healing events in `C:\ProgramData\KickFox\` (`telemetry_samples.tsv` / `telemetry_events.tsv`) with automatic pruning and compaction.
+- **Pure status & data observability dashboard** – DPI-aware, bilingual (Traditional Chinese / English) tray dashboard featuring a live 3-segment topology bar (`PC → Router → Internet | DNS`), 7-day KPI summary cards, dual-axis interactive trend chart (`1h / 6h / 24h / 7d` with peak-preserving downsampling and hover crosshair tooltips), structured event timeline, temporary 1-hour pause, zero-UAC manual reconnect, and optional desktop balloon notifications.
+- **Hardened signed auto-update with rollback** – verifies RSA-3072 + SHA-256 signatures twice (before elevation and from a protected staged copy to prevent TOCTOU swaps), blocks Zip-Slip path traversal, backs up existing binaries, rolls back on failure, and keeps the background service running.
 
 ## Installation
 1. Open the [latest release](../../releases/latest).
@@ -37,9 +36,9 @@ Uninstall anytime from **Settings → Apps** (or *Programs and Features*), with 
 ```text
 KickFox.sln
 ├── src/
-│   ├── Shared/               Shared config, pipe client, localization, log rotation, RSA verifier, manifests & icons
-│   ├── KickFox/              KickFox.exe            – Non-elevated system tray & DPI-aware Settings UI
-│   ├── KickFoxService/       KickFoxService.exe     – Windows service (LocalSystem) & --console debug runner
+│   ├── Shared/               Shared config, telemetry store, pipe client, localization, log rotation, RSA verifier, manifests & icons
+│   ├── KickFox/              KickFox.exe            – Non-elevated system tray & DPI-aware Status/Data Dashboard
+│   ├── KickFoxService/       KickFoxService.exe     – Windows service (LocalSystem), native Win32 sensing/healing & --console runner
 │   ├── KickFoxUpdater/       Updater.exe            – Elevated signed-package updater with backup & rollback
 │   ├── KickFoxInstaller/     KickFoxInstaller.exe   – Self-contained single-file installer
 │   └── KickFoxUninstaller/   KickFoxUninstaller.exe – Uninstaller
@@ -48,8 +47,9 @@ KickFox.sln
 └── .github/workflows/ci.yml  GitHub Actions CI & tag-triggered Release pipeline
 ```
 
-Logs automatically rotate at 1 MB (keeping one `.old` file):
-- Service & updater logs: `C:\ProgramData\KickFox\monitor_log.txt` and `updater_log.txt`
+Logs and telemetry automatically stay bounded:
+- Service & updater logs (1 MB rotation, one `.old` file): `C:\ProgramData\KickFox\monitor_log.txt` and `updater_log.txt`
+- 7-day telemetry blackbox: `C:\ProgramData\KickFox\telemetry_samples.tsv` and `telemetry_events.tsv`
 - Per-user tray log: `%LOCALAPPDATA%\KickFox\tray_log.txt`
 
 ## Building & Testing from Source

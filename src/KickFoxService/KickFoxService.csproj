@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="System.Management" />
     <Reference Include="System.ServiceProcess" />
     <Reference Include="System.Web.Extensions" />
   </ItemGroup>
@@ -15,6 +16,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\AppVersion.cs" Link="Shared\AppVersion.cs" />
     <Compile Include="..\Shared\Shared.cs" Link="Shared\Shared.cs" />
+    <Compile Include="..\Shared\Telemetry.cs" Link="Shared\Telemetry.cs" />
   </ItemGroup>
 
 </Project>

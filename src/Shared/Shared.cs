@@ -15,6 +15,16 @@ namespace KickFox
         public const string ServiceDisplayName = "KickFox Network Monitor";
         public const string ServiceDescription = "Monitors internet connectivity and restarts the Wi-Fi adapter when the wireless link is stuck.";
         public const string PipeName = "KickFox.Control";
+        /// <summary>Allows tests to isolate IPC from a live installed service via KICKFOX_PIPE_NAME.</summary>
+        public static string EffectivePipeName
+        {
+            get
+            {
+                string over = Environment.GetEnvironmentVariable("KICKFOX_PIPE_NAME");
+                if (!string.IsNullOrEmpty(over)) return over;
+                return PipeName;
+            }
+        }
         public const string LegacyTaskName = "KickFox";          // v1.x scheduled task (removed on upgrade)
         public const string RunValueName = "KickFox";            // HKLM\...\Run entry for the tray app
         public const string TrayMutex = @"Local\KickFox.Tray";   // one tray per logon session
@@ -36,6 +46,8 @@ namespace KickFox
         public static string ConfigFile { get { return Path.Combine(DataDir, "config.ini"); } }
         public static string MonitorLog { get { return Path.Combine(DataDir, "monitor_log.txt"); } }
         public static string UpdaterLog { get { return Path.Combine(DataDir, "updater_log.txt"); } }
+        public static string TelemetrySamplesFile { get { return Path.Combine(DataDir, "telemetry_samples.tsv"); } }
+        public static string TelemetryEventsFile { get { return Path.Combine(DataDir, "telemetry_events.tsv"); } }
         /// <summary>Per-user data for the (non-elevated) tray app.</summary>
         public static string UserLog { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KickFox", "tray_log.txt"); } }
     }
@@ -89,6 +101,7 @@ namespace KickFox
         public List<string> PingTargets { get; set; }
         public bool IsEnabled { get; set; }
         public int UpdateCheckDays { get; set; }
+        public bool NotifyOnEvents { get; set; }
 
         public Config()
         {
@@ -98,6 +111,7 @@ namespace KickFox
             PingTargets = new List<string> { "8.8.8.8", "1.1.1.1", "168.95.1.1" };
             IsEnabled = true;
             UpdateCheckDays = 1;
+            NotifyOnEvents = true;
         }
 
         private static readonly Regex HostPattern = new Regex(@"^[A-Za-z0-9][A-Za-z0-9.\-:]{0,252}$");
@@ -135,6 +149,7 @@ namespace KickFox
                     case "MaxRetries": if (int.TryParse(value, out i)) config.MaxRetries = i; break;
                     case "IsEnabled": if (bool.TryParse(value, out b)) config.IsEnabled = b; break;
                     case "UpdateCheckDays": if (int.TryParse(value, out i)) config.UpdateCheckDays = i; break;
+                    case "NotifyOnEvents": if (bool.TryParse(value, out b)) config.NotifyOnEvents = b; break;
                     case "PingTargets":
                         var targets = new List<string>();
                         foreach (string t in value.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) targets.Add(t.Trim());
@@ -156,6 +171,7 @@ namespace KickFox
                 "MaxRetries=" + MaxRetries,
                 "IsEnabled=" + IsEnabled,
                 "UpdateCheckDays=" + UpdateCheckDays,
+                "NotifyOnEvents=" + NotifyOnEvents,
                 "PingTargets=" + string.Join(",", PingTargets.ToArray())
             };
             string temp = path + ".tmp";
@@ -173,7 +189,7 @@ namespace KickFox
     }
 
     /// <summary>What the service is doing right now. Sent to the tray, which turns it into localized text.</summary>
-    public enum MonitorState { Starting, Checking, Online, Kicking, UpstreamWifi, UpstreamWired, Sleeping, Disabled, ResumeGrace }
+    public enum MonitorState { Starting, Checking, Online, Degraded, Kicking, UpstreamWifi, UpstreamWired, CaptivePortal, Sleeping, PausedTemp, Disabled, ResumeGrace }
 
     public class StatusSnapshot
     {
@@ -185,7 +201,41 @@ namespace KickFox
         public bool UseMaxRetries { get; set; }
         public string LastChecked { get; set; }   // ISO 8601 or null
         public string SleepUntil { get; set; }    // ISO 8601 or null
+        public string PausedUntil { get; set; }   // ISO 8601 or null
         public string ServiceVersion { get; set; }
+
+        // Multi-dimensional live telemetry
+        public string Ssid { get; set; }
+        public string Bssid { get; set; }
+        public string Band { get; set; }
+        public int Channel { get; set; }
+        public int RssiDbm { get; set; }
+        public double RxMbps { get; set; }
+        public double TxMbps { get; set; }
+        public string PhyType { get; set; }
+        public string GatewayIp { get; set; }
+        public bool GatewayReachable { get; set; }
+        public long GatewayPingMs { get; set; }
+        public long ExternalPingMs { get; set; }
+        public long JitterMs { get; set; }
+        public int LossPct { get; set; }
+        public long DnsMs { get; set; }
+        public bool DnsHealthy { get; set; }
+        public int TotalHeals { get; set; }
+        public int WifiOutages { get; set; }
+        public int IspOutages { get; set; }
+
+        public StatusSnapshot()
+        {
+            GatewayPingMs = -1;
+            ExternalPingMs = -1;
+            DnsMs = -1;
+            Ssid = "";
+            Bssid = "";
+            Band = "";
+            PhyType = "";
+            GatewayIp = "";
+        }
 
         public MonitorState GetState()
         {
@@ -203,8 +253,11 @@ namespace KickFox
 
     public class PipeRequest
     {
-        public string Command { get; set; }   // status | getconfig | setconfig | checknow
+        public string Command { get; set; }   // status | getconfig | setconfig | checknow | gettelemetry | pause | healnow
         public Config Config { get; set; }
+        public long SinceUnix { get; set; }
+        public int MaxPoints { get; set; }
+        public int PauseMinutes { get; set; }
     }
 
     public class PipeResponse
@@ -213,6 +266,7 @@ namespace KickFox
         public string Error { get; set; }
         public StatusSnapshot Status { get; set; }
         public Config Config { get; set; }
+        public TelemetryPayload Telemetry { get; set; }
     }
 
     /// <summary>Client side of the tray &lt;-&gt; service channel. One JSON line per request and per response.</summary>
@@ -220,7 +274,7 @@ namespace KickFox
     {
         public static PipeResponse Send(PipeRequest request, int connectTimeoutMs)
         {
-            return SendTo(Names.PipeName, request, connectTimeoutMs);
+            return SendTo(Names.EffectivePipeName, request, connectTimeoutMs);
         }
 
         internal static PipeResponse SendTo(string pipeName, PipeRequest request, int connectTimeoutMs)
@@ -229,6 +283,7 @@ namespace KickFox
             {
                 pipe.Connect(connectTimeoutMs);
                 var serializer = new JavaScriptSerializer();
+                serializer.MaxJsonLength = 16 * 1024 * 1024;
                 var encoding = new UTF8Encoding(false);
                 var writer = new StreamWriter(pipe, encoding);
                 writer.AutoFlush = true;
