@@ -1,8 +1,17 @@
-# Build output
+# .NET SDK / MSBuild / IDE outputs
+[Bb]in/
+[Oo]bj/
+[Tt]est[Rr]esults/
+.vs/
+*.user
+*.suo
+
+# Release & packaging outputs
 *.exe
+*.dll
+*.pdb
 *.zip
 *.sig
-*.pdb
 dist/
 GitHub_Upload_Prep/
 

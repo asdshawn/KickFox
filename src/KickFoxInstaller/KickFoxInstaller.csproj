@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>KickFoxInstaller</AssemblyName>
+    <RootNamespace>KickFox</RootNamespace>
+    <ApplicationIcon>..\Shared\icon.ico</ApplicationIcon>
+    <ApplicationManifest>..\Shared\Admin.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.ServiceProcess" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\AppVersion.cs" Link="Shared\AppVersion.cs" />
+    <Compile Include="..\Shared\Shared.cs" Link="Shared\Shared.cs" />
+    <Compile Include="..\Shared\ServiceSetup.cs" Link="Shared\ServiceSetup.cs" />
+  </ItemGroup>
+
+  <!-- Build-order dependencies only: ensures payload EXEs exist before this installer embeds them, without runtime assembly coupling. -->
+  <ItemGroup>
+    <ProjectReference Include="..\KickFox\KickFox.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\KickFoxService\KickFoxService.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\KickFoxUninstaller\KickFoxUninstaller.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\KickFoxUpdater\KickFoxUpdater.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <Target Name="EmbedBuiltPayloads"
+          BeforeTargets="AssignTargetPaths;SplitResourcesByCulture;PrepareResources"
+          DependsOnTargets="ResolveProjectReferences"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <ItemGroup>
+      <_PayloadExe Include="..\KickFox\bin\$(Configuration)\KickFox.exe" LogicalName="payload.KickFox.exe" />
+      <_PayloadExe Include="..\KickFoxService\bin\$(Configuration)\KickFoxService.exe" LogicalName="payload.KickFoxService.exe" />
+      <_PayloadExe Include="..\KickFoxUninstaller\bin\$(Configuration)\KickFoxUninstaller.exe" LogicalName="payload.KickFoxUninstaller.exe" />
+      <_PayloadExe Include="..\KickFoxUpdater\bin\$(Configuration)\Updater.exe" LogicalName="payload.Updater.exe" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_PayloadExe.Identity)')" Text="Missing payload executable for installer embedding: %(_PayloadExe.Identity)" />
+    <ItemGroup>
+      <EmbeddedResource Include="@(_PayloadExe)" LogicalName="%(_PayloadExe.LogicalName)" Visible="false" />
+    </ItemGroup>
+  </Target>
+
+</Project>

@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>KickFox</AssemblyName>
+    <RootNamespace>KickFox</RootNamespace>
+    <ApplicationIcon>..\Shared\icon.ico</ApplicationIcon>
+    <ApplicationManifest>..\Shared\User.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.ServiceProcess" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\AppVersion.cs" Link="Shared\AppVersion.cs" />
+    <Compile Include="..\Shared\Shared.cs" Link="Shared\Shared.cs" />
+    <Compile Include="..\Shared\ServiceSetup.cs" Link="Shared\ServiceSetup.cs" />
+    <Compile Include="..\Shared\UpdateVerifier.cs" Link="Shared\UpdateVerifier.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\Shared\UpdatePublicKey.xml" LogicalName="UpdatePublicKey.xml" Link="Shared\UpdatePublicKey.xml" />
+    <EmbeddedResource Include="..\Shared\IconNormal.ico" LogicalName="IconNormal.ico" Link="Icons\IconNormal.ico" />
+    <EmbeddedResource Include="..\Shared\IconKickA.ico" LogicalName="IconKickA.ico" Link="Icons\IconKickA.ico" />
+    <EmbeddedResource Include="..\Shared\IconKickB.ico" LogicalName="IconKickB.ico" Link="Icons\IconKickB.ico" />
+    <EmbeddedResource Include="..\Shared\IconFatal.ico" LogicalName="IconFatal.ico" Link="Icons\IconFatal.ico" />
+  </ItemGroup>
+
+</Project>

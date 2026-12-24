@@ -220,7 +220,12 @@ namespace KickFox
     {
         public static PipeResponse Send(PipeRequest request, int connectTimeoutMs)
         {
-            using (var pipe = new NamedPipeClientStream(".", Names.PipeName, PipeDirection.InOut))
+            return SendTo(Names.PipeName, request, connectTimeoutMs);
+        }
+
+        internal static PipeResponse SendTo(string pipeName, PipeRequest request, int connectTimeoutMs)
+        {
+            using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut))
             {
                 pipe.Connect(connectTimeoutMs);
                 var serializer = new JavaScriptSerializer();

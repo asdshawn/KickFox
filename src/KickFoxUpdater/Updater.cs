@@ -21,9 +21,9 @@ namespace KickFoxUpdater
     /// Updater.exe can't overwrite itself while running, so a new updater is staged as
     /// "Updater.new.exe" and the service swaps it in when it starts.
     /// </summary>
-    class Program
+    internal class Program
     {
-        static int Main(string[] args)
+        internal static int Main(string[] args)
         {
             string installDir = AppDomain.CurrentDomain.BaseDirectory;
 

@@ -676,15 +676,22 @@ namespace KickFox
     class PipeServer
     {
         private const int Instances = 2;
+        private readonly string pipeName;
         private readonly Func<PipeRequest, PipeResponse> handler;
         private readonly Action<string> log;
         private readonly List<Thread> threads = new List<Thread>();
         private volatile bool running;
 
         public PipeServer(Func<PipeRequest, PipeResponse> handler, Action<string> log)
+            : this(handler, log, Names.PipeName)
+        {
+        }
+
+        internal PipeServer(Func<PipeRequest, PipeResponse> handler, Action<string> log, string pipeName)
         {
             this.handler = handler;
             this.log = log;
+            this.pipeName = pipeName;
         }
 
         public void Start()
@@ -706,7 +713,7 @@ namespace KickFox
             // Unblock threads waiting in WaitForConnection.
             foreach (Thread t in threads)
             {
-                try { using (var c = new NamedPipeClientStream(".", Names.PipeName)) c.Connect(300); } catch { }
+                try { using (var c = new NamedPipeClientStream(".", pipeName)) c.Connect(300); } catch { }
             }
         }
 
@@ -718,7 +725,7 @@ namespace KickFox
             {
                 try
                 {
-                    using (NamedPipeServerStream server = CreateServer())
+                    using (NamedPipeServerStream server = CreateServer(pipeName))
                     {
                         server.WaitForConnection();
                         if (!running) break;
@@ -751,7 +758,7 @@ namespace KickFox
             }
         }
 
-        private static NamedPipeServerStream CreateServer()
+        private static NamedPipeServerStream CreateServer(string pipeName)
         {
             // Signed-in users may talk to the service but can't create competing server instances.
             var security = new PipeSecurity();
@@ -759,7 +766,7 @@ namespace KickFox
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
             security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User, PipeAccessRights.FullControl, AccessControlType.Allow));
-            return new NamedPipeServerStream(Names.PipeName, PipeDirection.InOut, Instances, PipeTransmissionMode.Byte, PipeOptions.None, 4096, 4096, security);
+            return new NamedPipeServerStream(pipeName, PipeDirection.InOut, Instances, PipeTransmissionMode.Byte, PipeOptions.None, 4096, 4096, security);
         }
     }
 }

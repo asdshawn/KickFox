@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>Updater</AssemblyName>
+    <RootNamespace>KickFoxUpdater</RootNamespace>
+    <ApplicationIcon>..\Shared\icon.ico</ApplicationIcon>
+    <ApplicationManifest>..\Shared\Admin.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.ServiceProcess" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Shared\AppVersion.cs" Link="Shared\AppVersion.cs" />
+    <Compile Include="..\Shared\Shared.cs" Link="Shared\Shared.cs" />
+    <Compile Include="..\Shared\ServiceSetup.cs" Link="Shared\ServiceSetup.cs" />
+    <Compile Include="..\Shared\UpdateVerifier.cs" Link="Shared\UpdateVerifier.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\Shared\UpdatePublicKey.xml" LogicalName="UpdatePublicKey.xml" Link="Shared\UpdatePublicKey.xml" />
+  </ItemGroup>
+
+</Project>

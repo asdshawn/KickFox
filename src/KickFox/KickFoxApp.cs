@@ -676,7 +676,7 @@ namespace KickFox
             catch { }
         }
 
-        private static Version ParseVersion(string tag)
+        internal static Version ParseVersion(string tag)
         {
             if (string.IsNullOrEmpty(tag)) return null;
             string s = tag.Trim().TrimStart('v', 'V');
