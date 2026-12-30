@@ -572,6 +572,141 @@ namespace KickFox
     /// <summary>In-process WMI MSFT_NetAdapter hard restarter (zero powershell.exe dependency).</summary>
     internal static class AdapterRestarter
     {
+        private static readonly object PendingSync = new object();
+        private static readonly HashSet<string> PendingReenable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static bool pendingLoaded;
+
+        internal static void ResetPendingCacheForTests()
+        {
+            lock (PendingSync)
+            {
+                PendingReenable.Clear();
+                pendingLoaded = false;
+            }
+        }
+
+        private static void EnsurePendingLoadedLocked()
+        {
+            if (pendingLoaded) return;
+            pendingLoaded = true;
+            PendingReenable.Clear();
+            try
+            {
+                string path = Paths.DisabledAdaptersFile;
+                if (File.Exists(path))
+                {
+                    foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+                    {
+                        string trimmed = raw == null ? "" : raw.Trim();
+                        if (trimmed.Length > 0) PendingReenable.Add(trimmed);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void PersistPendingLocked()
+        {
+            try
+            {
+                string path = Paths.DisabledAdaptersFile;
+                if (PendingReenable.Count == 0)
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    return;
+                }
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                var list = new List<string>(PendingReenable);
+                File.WriteAllLines(path, list.ToArray(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        internal static void MarkPendingReenable(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            lock (PendingSync)
+            {
+                EnsurePendingLoadedLocked();
+                if (PendingReenable.Add(name.Trim())) PersistPendingLocked();
+            }
+        }
+
+        internal static void ClearPendingReenable(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            lock (PendingSync)
+            {
+                EnsurePendingLoadedLocked();
+                if (PendingReenable.Remove(name.Trim())) PersistPendingLocked();
+            }
+        }
+
+        internal static bool IsPendingReenable(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            lock (PendingSync)
+            {
+                EnsurePendingLoadedLocked();
+                return PendingReenable.Contains(name.Trim());
+            }
+        }
+
+        internal static uint InvokeCimMethodNoArgs(ManagementObject mo, string methodName)
+        {
+            using (ManagementBaseObject outParams = mo.InvokeMethod(methodName, (ManagementBaseObject)null, (InvokeMethodOptions)null))
+            {
+                if (outParams == null) return 0;
+                foreach (PropertyData prop in outParams.Properties)
+                {
+                    if (string.Equals(prop.Name, "ReturnValue", StringComparison.OrdinalIgnoreCase) && prop.Value != null)
+                    {
+                        return Convert.ToUInt32(prop.Value);
+                    }
+                }
+                return 0;
+            }
+        }
+
+        internal static bool ShouldRestartAdapterValues(int media, bool isVirtual, int adminStatus, int state, string name)
+        {
+            if (media != 9 && media != 1) return false; // 9 = Native 802.11, 1 = Wireless LAN
+            if (isVirtual) return false;
+            if (state == 3) return false; // Not Present
+            if (adminStatus != 1)
+            {
+                // Never turn on an adapter the user disabled on purpose; only rescue ones KickFox itself disabled.
+                return !string.IsNullOrEmpty(name) && IsPendingReenable(name);
+            }
+            return true;
+        }
+
+        private static bool ShouldRestartAdapter(ManagementObject mo)
+        {
+            int media = mo["NdisPhysicalMedium"] == null ? 0 : Convert.ToInt32(mo["NdisPhysicalMedium"]);
+            bool isVirtual = mo["Virtual"] != null && Convert.ToBoolean(mo["Virtual"]);
+            int adminStatus = mo["InterfaceAdminStatus"] == null ? 0 : Convert.ToInt32(mo["InterfaceAdminStatus"]);
+            int state = mo["State"] == null ? 0 : Convert.ToInt32(mo["State"]);
+            string name = Convert.ToString(mo["Name"]);
+            return ShouldRestartAdapterValues(media, isVirtual, adminStatus, state, name);
+        }
+
+        internal static void RecoverStrandedAdapters(Action<string> log)
+        {
+            List<string> snapshot;
+            lock (PendingSync)
+            {
+                EnsurePendingLoadedLocked();
+                snapshot = new List<string>(PendingReenable);
+            }
+            foreach (string name in snapshot)
+            {
+                if (log != null) log("Recovering adapter left disabled by previous session: " + name);
+                EnsureAdapterEnabled(null, name, log);
+            }
+        }
+
         public static int HardRestartPhysicalWifiAdapters(Action<string> log, Func<bool> isStopping)
         {
             int restarted = 0;
@@ -585,18 +720,46 @@ namespace KickFox
                         {
                             if (!ShouldRestartAdapter(mo)) continue;
                             string name = Convert.ToString(mo["Name"]);
+                            int adminStatus = mo["InterfaceAdminStatus"] == null ? 0 : Convert.ToInt32(mo["InterfaceAdminStatus"]);
+
+                            if (adminStatus != 1)
+                            {
+                                log("Re-enabling previously disabled Wi-Fi adapter: " + name);
+                                if (EnsureAdapterEnabled(mo, name, log)) restarted++;
+                                continue;
+                            }
+
+                            bool disableStarted = false;
+                            bool enableDone = false;
                             try
                             {
+                                MarkPendingReenable(name);
+                                disableStarted = true;
                                 log("Disabling Wi-Fi adapter (WMI): " + name);
-                                mo.InvokeMethod("Disable", null);
+                                uint rc = InvokeCimMethodNoArgs(mo, "Disable");
+                                if (rc != 0) throw new InvalidOperationException("CIM Disable returned " + rc);
                                 WaitMs(4000, isStopping);
                                 log("Enabling Wi-Fi adapter (WMI): " + name);
-                                mo.InvokeMethod("Enable", null);
-                                restarted++;
+                                enableDone = EnsureAdapterEnabled(mo, name, log);
+                                if (enableDone) restarted++;
                             }
                             catch (Exception ex)
                             {
                                 log("WMI adapter restart failed for " + name + ": " + ex.Message);
+                                if (IsAdapterAdminEnabledWmi(name))
+                                {
+                                    // Disable never took effect in WMI -> fall back to netsh disable/enable for this adapter.
+                                    enableDone = RestartSingleAdapterViaNetsh(name, log, isStopping);
+                                    if (enableDone) restarted++;
+                                }
+                            }
+                            finally
+                            {
+                                if (disableStarted && !enableDone)
+                                {
+                                    log("Emergency re-enable safeguard for Wi-Fi adapter: " + name);
+                                    EnsureAdapterEnabled(null, name, log);
+                                }
                             }
                         }
                     }
@@ -610,21 +773,129 @@ namespace KickFox
             }
         }
 
-        private static bool ShouldRestartAdapter(ManagementObject mo)
+        private static bool QueryAdapterAdminStatus(string name, out int adminStatus)
         {
-            int media = mo["NdisPhysicalMedium"] == null ? 0 : Convert.ToInt32(mo["NdisPhysicalMedium"]);
-            if (media != 9 && media != 1) return false; // 9 = Native 802.11, 1 = Wireless LAN
+            adminStatus = -1;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(@"ROOT\StandardCimv2", "SELECT * FROM MSFT_NetAdapter"))
+                {
+                    foreach (ManagementObject mo in searcher.Get())
+                    {
+                        using (mo)
+                        {
+                            string cur = Convert.ToString(mo["Name"]);
+                            if (!string.Equals(cur, name, StringComparison.OrdinalIgnoreCase)) continue;
+                            adminStatus = mo["InterfaceAdminStatus"] == null ? -1 : Convert.ToInt32(mo["InterfaceAdminStatus"]);
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
 
-            bool isVirtual = mo["Virtual"] != null && Convert.ToBoolean(mo["Virtual"]);
-            if (isVirtual) return false;
+        private static bool IsAdapterAdminEnabledWmi(string name)
+        {
+            int status;
+            return QueryAdapterAdminStatus(name, out status) && status == 1;
+        }
 
-            // InterfaceAdminStatus == 1 means enabled by user. Never turn on an adapter the user disabled on purpose.
-            int adminStatus = mo["InterfaceAdminStatus"] == null ? 0 : Convert.ToInt32(mo["InterfaceAdminStatus"]);
-            if (adminStatus != 1) return false;
+        private static bool EnsureAdapterEnabled(ManagementObject existingMo, string name, Action<string> log)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
 
-            int state = mo["State"] == null ? 0 : Convert.ToInt32(mo["State"]);
-            if (state == 3) return false; // Not Present
+            bool cimEnableOk = false;
+            if (existingMo != null)
+            {
+                try
+                {
+                    uint rc = InvokeCimMethodNoArgs(existingMo, "Enable");
+                    cimEnableOk = (rc == 0);
+                    if (!cimEnableOk && log != null) log("CIM Enable returned " + rc + " for " + name);
+                }
+                catch (Exception ex)
+                {
+                    if (log != null) log("WMI Enable on existing handle failed for " + name + ": " + ex.Message);
+                }
+            }
+
+            if (!cimEnableOk)
+            {
+                try
+                {
+                    using (var searcher = new ManagementObjectSearcher(@"ROOT\StandardCimv2", "SELECT * FROM MSFT_NetAdapter"))
+                    {
+                        foreach (ManagementObject freshMo in searcher.Get())
+                        {
+                            using (freshMo)
+                            {
+                                string cur = Convert.ToString(freshMo["Name"]);
+                                if (!string.Equals(cur, name, StringComparison.OrdinalIgnoreCase)) continue;
+                                uint rc = InvokeCimMethodNoArgs(freshMo, "Enable");
+                                cimEnableOk = (rc == 0);
+                                if (!cimEnableOk && log != null) log("Fresh WMI Enable returned " + rc + " for " + name);
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (log != null) log("Fresh WMI Enable query failed for " + name + ": " + ex.Message);
+                }
+            }
+
+            int statusAfterWmi;
+            bool wmiKnown = QueryAdapterAdminStatus(name, out statusAfterWmi);
+            if (!wmiKnown || statusAfterWmi != 1)
+            {
+                if (log != null) log("Running netsh fallback enable for Wi-Fi adapter: " + name);
+                RunNetsh("interface set interface name=\"" + name.Replace("\"", "") + "\" admin=enabled");
+                int statusAfterNetsh;
+                bool wmiAfterNetsh = QueryAdapterAdminStatus(name, out statusAfterNetsh);
+                if (!wmiAfterNetsh || statusAfterNetsh == 1)
+                {
+                    ClearPendingReenable(name);
+                    return true;
+                }
+                if (log != null) log("Adapter " + name + " is still disabled after WMI + netsh enable attempts (status=" + statusAfterNetsh + ").");
+                return false;
+            }
+
+            ClearPendingReenable(name);
             return true;
+        }
+
+        private static bool RestartSingleAdapterViaNetsh(string name, Action<string> log, Func<bool> isStopping)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            string safeName = name.Replace("\"", "");
+            MarkPendingReenable(name);
+            bool enabled = false;
+            try
+            {
+                if (log != null) log("Restarting Wi-Fi adapter (netsh): " + name);
+                RunNetsh("interface set interface name=\"" + safeName + "\" admin=disabled");
+                WaitMs(4000, isStopping);
+            }
+            finally
+            {
+                RunNetsh("interface set interface name=\"" + safeName + "\" admin=enabled");
+                int statusAfter;
+                bool wmiOk = QueryAdapterAdminStatus(name, out statusAfter);
+                if (!wmiOk || statusAfter == 1)
+                {
+                    ClearPendingReenable(name);
+                    enabled = true;
+                }
+                else
+                {
+                    enabled = EnsureAdapterEnabled(null, name, log);
+                }
+            }
+            return enabled;
         }
 
         private static int FallbackNetshRestart(Action<string> log, Func<bool> isStopping)
@@ -636,11 +907,7 @@ namespace KickFox
                 if (ni.OperationalStatus == OperationalStatus.NotPresent || ni.OperationalStatus == OperationalStatus.LowerLayerDown) continue;
                 string name = ni.Name;
                 if (string.IsNullOrEmpty(name)) continue;
-                log("Restarting Wi-Fi adapter (netsh): " + name);
-                RunNetsh("interface set interface name=\"" + name.Replace("\"", "") + "\" admin=disabled");
-                WaitMs(4000, isStopping);
-                RunNetsh("interface set interface name=\"" + name.Replace("\"", "") + "\" admin=enabled");
-                restarted++;
+                if (RestartSingleAdapterViaNetsh(name, log, isStopping)) restarted++;
             }
             return restarted;
         }

@@ -197,6 +197,7 @@ namespace KickFox
 
             telemetry = new TelemetryStore(Paths.TelemetrySamplesFile, Paths.TelemetryEventsFile);
             telemetry.LoadFromDisk();
+            AdapterRestarter.RecoverStrandedAdapters(Log);
             RecordEvent("ServiceStart", 0, 0, "", 0,
                 string.Format("KickFox service {0} started.", AppInfo.Version),
                 string.Format("KickFox 背景服務 {0} 已啟動。", AppInfo.Version));
@@ -706,13 +707,16 @@ namespace KickFox
                 }
                 Log(string.Format("L3 hard restart recovered in {0:0.0}s (ping {1} ms).", swL3.Elapsed.TotalSeconds, pingAfter));
             }
-            RecordEvent("HealL3", 3, (int)swL3.ElapsedMilliseconds, ssid, rssi,
-                recoveredL3
-                    ? string.Format("L3 adapter reset recovered in {0:0.0}s (ping {1} ms).", swL3.Elapsed.TotalSeconds, pingAfter)
-                    : string.Format("L3 adapter reset completed (attempt {0}, {1} adapter(s)).", failures, count),
-                recoveredL3
-                    ? string.Format("第 3 級硬重啟網卡成功恢復（費時 {0:0.0} 秒，Ping {1} ms）。", swL3.Elapsed.TotalSeconds, pingAfter)
-                    : string.Format("已執行第 3 級硬重啟網卡（第 {0} 次，共 {1} 張網卡）。", failures, count));
+            if (recoveredL3 || count > 0 || failures == 1)
+            {
+                RecordEvent("HealL3", 3, (int)swL3.ElapsedMilliseconds, ssid, rssi,
+                    recoveredL3
+                        ? string.Format("L3 adapter reset recovered in {0:0.0}s (ping {1} ms).", swL3.Elapsed.TotalSeconds, pingAfter)
+                        : string.Format("L3 adapter reset completed (attempt {0}, {1} adapter(s)).", failures, count),
+                    recoveredL3
+                        ? string.Format("第 3 級硬重啟網卡成功恢復（費時 {0:0.0} 秒，Ping {1} ms）。", swL3.Elapsed.TotalSeconds, pingAfter)
+                        : string.Format("已執行第 3 級硬重啟網卡（第 {0} 次，共 {1} 張網卡）。", failures, count));
+            }
 
             lock (sync) eventsIgnoredUntil = DateTime.Now.AddSeconds(PostKickEventCooldownSeconds);
         }

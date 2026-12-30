@@ -468,5 +468,99 @@ namespace KickFox.Tests
                 Directory.Delete(dir, true);
             }
         }
+
+        [Fact]
+        public void AdapterRestarter_PendingReenable_PersistsToDisk_AndProtectsUserDisabledWhileRescuingStranded()
+        {
+            string dir = CreateTempDir();
+            string prevDataDir = Environment.GetEnvironmentVariable("KICKFOX_DATA_DIR");
+            Environment.SetEnvironmentVariable("KICKFOX_DATA_DIR", dir);
+            try
+            {
+                AdapterRestarter.ResetPendingCacheForTests();
+
+                // User-disabled adapter must NOT be touched.
+                Assert.False(AdapterRestarter.ShouldRestartAdapterValues(9, false, 2, 2, "Wi-Fi"));
+                Assert.True(AdapterRestarter.ShouldRestartAdapterValues(9, false, 1, 2, "Wi-Fi"));
+                Assert.False(AdapterRestarter.ShouldRestartAdapterValues(9, true, 1, 2, "Wi-Fi"));
+                Assert.False(AdapterRestarter.ShouldRestartAdapterValues(9, false, 1, 3, "Wi-Fi"));
+
+                // Mark adapter pending re-enable, verify disk persistence across simulated restart.
+                AdapterRestarter.MarkPendingReenable("Wi-Fi");
+                Assert.True(File.Exists(Paths.DisabledAdaptersFile));
+
+                AdapterRestarter.ResetPendingCacheForTests();
+                Assert.True(AdapterRestarter.ShouldRestartAdapterValues(9, false, 2, 2, "Wi-Fi"));
+                Assert.True(AdapterRestarter.IsPendingReenable("wi-fi"));
+
+                // Once re-enabled and cleared, marker file is removed and user-disabled protection resumes.
+                AdapterRestarter.ClearPendingReenable("Wi-Fi");
+                Assert.False(AdapterRestarter.ShouldRestartAdapterValues(9, false, 2, 2, "Wi-Fi"));
+                Assert.False(File.Exists(Paths.DisabledAdaptersFile));
+            }
+            finally
+            {
+                AdapterRestarter.ResetPendingCacheForTests();
+                Environment.SetEnvironmentVariable("KICKFOX_DATA_DIR", prevDataDir);
+                Directory.Delete(dir, true);
+            }
+        }
+
+        [Fact]
+        public void Version_Is131_AndAdapterRestarterUsesSafeThreeArgCimInvoke()
+        {
+            Assert.Equal("1.3.1", AppInfo.Version);
+
+            var helper = typeof(AdapterRestarter).GetMethod(
+                "InvokeCimMethodNoArgs",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(helper);
+
+            // Inspect IL method tokens in AdapterRestarter to ensure 2-arg InvokeMethod(string, object[]) is never called.
+            var badMethod = typeof(System.Management.ManagementObject).GetMethod(
+                "InvokeMethod",
+                new[] { typeof(string), typeof(object[]) });
+            var goodMethod = typeof(System.Management.ManagementObject).GetMethod(
+                "InvokeMethod",
+                new[] { typeof(string), typeof(System.Management.ManagementBaseObject), typeof(System.Management.InvokeMethodOptions) });
+            Assert.NotNull(badMethod);
+            Assert.NotNull(goodMethod);
+
+            bool sawGood = false;
+
+            var mod = typeof(AdapterRestarter).Module;
+            var allMethods = typeof(AdapterRestarter).GetMethods(
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            foreach (var m in allMethods)
+            {
+                var body = m.GetMethodBody();
+                if (body == null) continue;
+                byte[] il = body.GetILAsByteArray();
+                for (int i = 0; i <= il.Length - 5; i++)
+                {
+                    byte op = il[i];
+                    if (op != 0x28 && op != 0x6F) continue; // call or callvirt
+                    int token = BitConverter.ToInt32(il, i + 1);
+                    if ((token & 0xFF000000) != 0x0A000000 && (token & 0xFF000000) != 0x06000000) continue;
+                    try
+                    {
+                        var resolved = mod.ResolveMethod(token);
+                        Assert.False(
+                            resolved.DeclaringType == typeof(System.Management.ManagementObject) &&
+                            resolved.Name == "InvokeMethod" &&
+                            resolved.GetParameters().Length == 2,
+                            $"Method {m.Name} must not call 2-arg ManagementObject.InvokeMethod(string, object[]).");
+                        if (resolved.DeclaringType == typeof(System.Management.ManagementObject) &&
+                            resolved.Name == "InvokeMethod" &&
+                            resolved.GetParameters().Length == 3)
+                        {
+                            sawGood = true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            Assert.True(sawGood, "AdapterRestarter must invoke 3-arg ManagementObject.InvokeMethod(string, ManagementBaseObject, InvokeMethodOptions).");
+        }
     }
 }

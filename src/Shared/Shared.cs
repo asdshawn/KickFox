@@ -48,6 +48,7 @@ namespace KickFox
         public static string UpdaterLog { get { return Path.Combine(DataDir, "updater_log.txt"); } }
         public static string TelemetrySamplesFile { get { return Path.Combine(DataDir, "telemetry_samples.tsv"); } }
         public static string TelemetryEventsFile { get { return Path.Combine(DataDir, "telemetry_events.tsv"); } }
+        public static string DisabledAdaptersFile { get { return Path.Combine(DataDir, "disabled_adapters.txt"); } }
         /// <summary>Per-user data for the (non-elevated) tray app.</summary>
         public static string UserLog { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KickFox", "tray_log.txt"); } }
     }
